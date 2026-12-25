@@ -230,6 +230,8 @@ class App:
 			if len(self.history) >= 20:
 				raise RuntimeError("达到 20 步上限")
 			action = {k: v for k, v in result.items() if k != "reason"}
+			if kind == "type" and self.history and self.history[-1] == action:
+				raise RuntimeError("模型再次要求输入相同文本，已拦截，请检查任务结果")
 			if self.history[-2:] == [action, action]:
 				raise RuntimeError("模型连续重复相同操作")
 			if USER.GetForegroundWindow() != self.target or ImageGrab.grab().size != self.size:
