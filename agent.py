@@ -87,6 +87,7 @@ def perform(a, size):
 from PIL import Image, ImageTk, ImageDraw
 import screen_local as screen
 import task_local as tasks
+from zdesk_ui import Overlay
 USER.GetForegroundWindow.restype = ctypes.c_void_p
 USER.SetForegroundWindow.argtypes = [ctypes.c_void_p]
 USER.IsWindow.argtypes = [ctypes.c_void_p]
@@ -286,53 +287,15 @@ class App:
         self.open_app=None
         self.expected_pid=None
         self.last_hwnd=None
-        root.title("桌助 ZD - 全本地混合识屏")
-        root.geometry("860x850")
-        tk.Label(root,text="输入一条消息即可：闲聊、看屏或操作指令自动分流。").pack(anchor="w",padx=8)
-        self.chat_view=scrolledtext.ScrolledText(root,height=10,state="disabled",wrap="word")
-        self.chat_view.pack(fill="x",padx=8,pady=4)
-        self.chat_view.tag_config("user",foreground="#245b94")
-        self.chat_view.tag_config("assistant",foreground="#176743")
-        self.chat_append("桌助：你好！可以直接和我聊天，也可以输入一句话让我操作电脑。\n\n","assistant")
-        self.goal=tk.Text(root,height=3)
-        self.goal.pack(fill="x",padx=8)
-        self.goal.bind("<Return>",self.enter_chat)
-        self.goal.bind("<Shift-Return>",lambda event:None)
-        row=tk.Frame(root)
-        row.pack(fill="x",padx=8,pady=4)
-        self.chat_send=tk.Button(row,text="发送 / 执行",command=self.start_chat)
-        self.chat_send.pack(side="left",padx=2)
-        self.chat_screen=tk.Button(row,text="看屏问答",command=lambda:self.start_chat(True))
-        self.chat_screen.pack(side="left",padx=2)
-        self.chat_clear=tk.Button(row,text="清空对话",command=self.clear_chat)
-        self.chat_clear.pack(side="left",padx=2)
-        self.go=tk.Button(row,text="识屏预览",command=self.start)
-        self.go.pack(side="left")
-        self.auto=tk.Button(row,text="一句话执行",command=lambda:self.start(True))
-        self.auto.pack(side="left",padx=4)
-        self.run=tk.Button(row,text="确认执行一步",command=self.approve,state="disabled")
-        self.run.pack(side="left",padx=8)
-        self.stop=tk.Button(row,text="停止",command=lambda:self.finish("已停止。"),state="disabled")
-        self.stop.pack(side="left")
-        pickrow=tk.Frame(root)
-        pickrow.pack(fill="x",padx=8,pady=2)
-        tk.Label(pickrow,text="本地识别目标：").pack(side="left")
-        self.picker=ttk.Combobox(pickrow,state="disabled",width=58)
-        self.picker.pack(side="left",fill="x",expand=True)
-        self.pickbtn=tk.Button(pickrow,text="预览选中目标",command=self.preview_target,state="disabled")
-        self.pickbtn.pack(side="left",padx=4)
-        self.picktargets=[]
-
-        self.info=scrolledtext.ScrolledText(root,height=6)
-        self.info.pack(fill="x",padx=8)
-        self.preview=tk.Label(root)
-        self.preview.pack(fill="both",expand=True,padx=8,pady=4)
-        self.log("截图、OCR、任务和模型全部在本机处理；不会上传。自动动作最多 20 步，按住 F8 停止。")
+        self.ui=Overlay(self,root)
+        self.chat_append("桌助：你好！可以直接聊天，或输入一句话让我操作电脑。\n\n","assistant")
+        self.log("就绪 · 模型、截图与识屏均在本机处理")
+        root.update_idletasks()
         self.own_hwnd=USER.GetAncestor(self.root.winfo_id(),2)
         self.root.after(200,self.track_window)
     def track_window(self):
         hwnd=USER.GetForegroundWindow()
-        if hwnd and hwnd!=self.own_hwnd and not self.automatic and not self.chat_busy:
+        if hwnd and hwnd!=self.own_hwnd and window_pid(hwnd)!=os.getpid() and not self.automatic and not self.chat_busy:
             self.last_hwnd=hwnd
         self.root.after(200,self.track_window)
     def focus_last_window(self):
@@ -345,6 +308,7 @@ class App:
         self.chat_view.insert("end",text,tag or ())
         self.chat_view.see("end")
         self.chat_view.config(state="disabled")
+        self.ui.on_chat(text,tag)
     def enter_chat(self,event):
         if event.state & 1:return None
         if self.chat_send.cget("state")!="disabled":self.start_chat()
@@ -353,10 +317,12 @@ class App:
         if self.chat_busy:return
         self.chat_history.clear()
         self.chat_view.config(state="normal");self.chat_view.delete("1.0","end");self.chat_view.config(state="disabled")
+        self.ui.reply="";self.ui.reply_text.set("已清空对话。")
     def set_controls(self,busy):
         for w in (self.chat_send,self.chat_screen,self.chat_clear,self.go,self.auto):
             w.config(state="disabled" if busy else "normal")
         self.stop.config(state="normal" if busy else "disabled")
+        self.ui.set_busy(busy)
     def start_chat(self,view_screen=False):
         goal=self.goal.get("1.0","end").strip()
         if not goal or len(goal)>2000:
@@ -456,6 +422,7 @@ class App:
         self.info.delete("1.0","end")
         self.info.insert("end",value)
         self.info.config(state="disabled")
+        self.ui.status_update(value)
     def progress(self,generation,message):
         if generation==self.generation:self.log(message)
     def start(self,automatic=False):
@@ -477,7 +444,7 @@ class App:
         self.target=None
         self.run.config(state="disabled")
         self.set_controls(True)
-        self.preview.config(image="")
+        self.preview.config(image="",text="识屏预览将在这里显示")
         self.fill_picker([])
         direct=tasks.direct_request(goal) if automatic else None
         if direct:
@@ -524,6 +491,7 @@ class App:
         self.log(message)
     def take_if_current(self,generation):
         if generation!=self.generation:return
+        if getattr(self,"ui",None):self.ui.hide_hud()
         if self.automatic and self.steps is not None:
             if self.open_app:
                 hwnd=USER.GetForegroundWindow();buf=ctypes.create_unicode_buffer(256)
@@ -557,9 +525,9 @@ class App:
                 if r:draw.rectangle(r,outline="red",width=5)
                 draw.ellipse((x-18,y-18,x+18,y+18),outline="red",width=5)
         # Preview the focused window with screen-coordinate overlay still aligned.
-        img=img.crop(self.box);img.thumbnail((720,360))
+        img=img.crop(self.box);img.thumbnail((self.ui.width-self.ui.px(37),self.ui.px(255)))
         self.photo=ImageTk.PhotoImage(img)
-        self.preview.config(image=self.photo)
+        self.preview.config(image=self.photo,text="")
     def take(self):
         try:
             t=time.perf_counter()
@@ -584,6 +552,7 @@ class App:
             self.root.deiconify()
             self.render()
         self.log("截图已获取（%.0fms），正在本地读取控件和文字…" % (cap*1000))
+        if self.automatic:self.ui.show_hud()
         step=self.steps[self.step_index] if self.automatic and self.steps is not None else None
         goal=step["instruction"] if step else self.task
         history=() if step else tuple(self.history)
@@ -663,9 +632,11 @@ class App:
             self.resume_auto=True
             self.automatic=False
             self.root.deiconify()
+            self.ui.set_mode("details")
             self.chat_append("桌助：任务暂停，请核对预览后继续。\n","assistant")
             detail+="\n未获得可靠自动执行证据：自动模式已暂停，请核对或选择本地目标。"
         self.set_controls(False)
+        if not self.automatic:self.ui.set_mode("details")
         kind=result.get("action")
         self.action=result if kind in ("click","type","key","scroll") else None
         shown={k:v for k,v in result.items() if not k.startswith("_") and k!="evidence"}
@@ -686,6 +657,9 @@ class App:
             raise RuntimeError("目标区域或屏幕尺寸变化，已阻止过期坐标")
     def auto_step(self,result):
         try:
+            hud_was_visible=self.ui.hud_visible
+            self.ui.hide_hud()
+            if hud_was_visible:time.sleep(0.04)
             kind=result["action"]
             if kind in ("error","done"):
                 self.finish(("任务结束（请核对实际结果）：" if kind=="done" else "模型请求失败：")+str(result.get("reason",""))+"\n"+self.detail)
