@@ -1,0 +1,260 @@
+"""Local Windows screen evidence. No cloud calls, no screenshots written to disk."""
+import base64
+import ctypes
+import io
+import json
+import math
+import os
+import re
+import subprocess
+import sys
+import time
+from pathlib import Path
+from PIL import Image, ImageChops, ImageGrab, ImageStat
+
+USER = ctypes.windll.user32
+USER.GetForegroundWindow.restype = ctypes.c_void_p
+USER.GetWindowRect.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.wintypes.RECT)] if hasattr(ctypes, "wintypes") else None
+from ctypes import wintypes
+USER.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+USER.GetWindowRect.restype = wintypes.BOOL
+
+MAX_TARGETS = 180
+INTERACTIVE = {"Button", "MenuItem", "Edit", "ComboBox", "CheckBox", "RadioButton", "Hyperlink", "TabItem", "TreeItem", "ListItem", "DataItem", "SplitButton", "Slider", "Spinner", "ToggleButton"}
+
+def png_b64(image):
+    b = io.BytesIO()
+    image.save(b, format="PNG", compress_level=1)
+    return base64.b64encode(b.getvalue()).decode("ascii")
+
+def grab_frame(hwnd):
+    """Capture just once. Coordinates remain physical primary-monitor pixels."""
+    image = ImageGrab.grab().convert("RGB")
+    if image.width < 1 or image.height < 1:
+        raise RuntimeError("截图为空")
+    r = wintypes.RECT()
+    if hwnd and USER.GetWindowRect(hwnd, ctypes.byref(r)):
+        box = (max(0, r.left), max(0, r.top), min(image.width, r.right), min(image.height, r.bottom))
+        if box[2] <= box[0] or box[3] <= box[1]:
+            raise RuntimeError("目标窗口不在主屏范围，请移到主屏")
+    else:
+        box = (0, 0, image.width, image.height)
+    return image, box
+
+def helper_command():
+    here = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
+    script = here / "screen_probe.ps1"
+    if not script.exists() and getattr(sys, "frozen", False):
+        script = Path(sys.executable).resolve().with_name("screen_probe.ps1")
+    code = script.read_text(encoding="utf-8-sig")
+    # Static local helper; input is sent via stdin, never command-line arguments.
+    return ["powershell.exe", "-NoLogo", "-NoProfile", "-NonInteractive", "-EncodedCommand",
+            base64.b64encode(code.encode("utf-16-le")).decode("ascii")]
+
+def probe(hwnd, cropped_image=None):
+    payload = {"hwnd": int(hwnd or 0)}
+    if cropped_image is not None:
+        payload["image"] = png_b64(cropped_image)
+    p = subprocess.run(helper_command(), input=json.dumps(payload), text=True,
+                       encoding="utf-8", capture_output=True, timeout=10,
+                       creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    if p.returncode:
+        raise RuntimeError("Windows 本地识屏助手执行失败（退出码 %s）" % p.returncode)
+    data = json.loads(p.stdout)
+    if not isinstance(data, dict):
+        raise RuntimeError("Windows 本地识屏结果非法")
+    return data
+
+def canonical(s):
+    return re.sub(r"[\s\u200b]+", "", str(s or "")).casefold().strip("“”‘’\"'")
+
+def valid_rect(rect, bounds):
+    try:
+        if len(rect) != 4 or any(not math.isfinite(float(v)) for v in rect):
+            return None
+        a,b,c,d = map(int, rect)
+        x0,y0,x1,y1 = bounds
+        a,b,c,d = max(x0,a),max(y0,b),min(x1,c),min(y1,d)
+        return (a,b,c,d) if c-a >= 3 and d-b >= 3 else None
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+def rect_close(a,b):
+    ax,ay=(a[0]+a[2])/2,(a[1]+a[3])/2
+    bx,by=(b[0]+b[2])/2,(b[1]+b[3])/2
+    return abs(ax-bx) <= 12 and abs(ay-by) <= 12
+
+def merge_ocr_cjk(items):
+    # WinRT can split each Chinese character into an independent word.
+    # Merge adjacent CJK-only words on the same line while retaining originals.
+    cjk = re.compile(r"^[\u3400-\u9fff]+$")
+    words = [x for x in items if x.get("role") == "word"]
+    words.sort(key=lambda x: (x["rect"][1]//18, x["rect"][0]))
+    merged=[]
+    for left in words:
+        if not cjk.fullmatch(canonical(left["text"])):
+            continue
+        r=list(left["rect"]); text=left["text"]
+        for _ in range(10):
+            h=max(1,r[3]-r[1])
+            nxt = [w for w in words if cjk.fullmatch(canonical(w["text"])) and
+                   0 <= w["rect"][0]-r[2] <= h*0.65 and
+                   abs((w["rect"][1]+w["rect"][3])/2-(r[1]+r[3])/2) <= h*0.45]
+            if not nxt: break
+            w=min(nxt,key=lambda a:a["rect"][0])
+            text+=w["text"]; r=[r[0],min(r[1],w["rect"][1]),w["rect"][2],max(r[3],w["rect"][3])]
+            merged.append({"source":"ocr","role":"phrase","text":text,"rect":r})
+    return merged
+
+def make_targets(data, box):
+    all_items=[]
+    uia=data.get("uia") or []
+    ocr=data.get("ocr") or []
+    # UIA is already absolute; OCR rectangles are relative to the crop.
+    for source, items in (("uia",uia),("ocr",ocr+merge_ocr_cjk(ocr))):
+        for obj in items:
+            label=str(obj.get("text","")).strip()[:100]
+            role=str(obj.get("role",""))[:30]
+            if not label and not (source=="uia" and role=="Edit"):
+                continue
+            r=obj.get("rect")
+            if source=="ocr" and isinstance(r,list) and len(r)==4:
+                r=[r[0]+box[0],r[1]+box[1],r[2]+box[0],r[3]+box[1]]
+            r=valid_rect(r,box)
+            if not r: continue
+            if any(canonical(label)==canonical(t["text"]) and rect_close(r,t["rect"]) and t["source"]==source for t in all_items):
+                continue
+            all_items.append(dict(source=source,text=label,role=role,rect=r,focused=bool(obj.get("focused",False))))
+            if len(all_items)>=MAX_TARGETS:break
+        if len(all_items)>=MAX_TARGETS:break
+    return [dict(t,id=("U" if t["source"]=="uia" else "O")+str(i+1)) for i,t in enumerate(all_items)]
+
+def inspect_frame(hwnd, image, box, only_uia=False):
+    st=time.perf_counter()
+    try:
+        data=probe(hwnd,None if only_uia else image.crop(box))
+        return make_targets(data,box), list(data.get("errors") or []), time.perf_counter()-st
+    except Exception as e:
+        return [],["本地识屏不可用："+str(e)],time.perf_counter()-st
+
+def exact_click(goal, targets, history=()):
+    """A literal one-click goal can bypass the model only for one unique match."""
+    m=re.fullmatch(r"(?:请\s*)?(?:点击|单击)\s*(?:按钮\s*)?(.+?)(?:\s*按钮)?[。！!]?\s*",goal.strip())
+    if not m: return None
+    label=canonical(m.group(1))
+    if not label or len(label)>45 or any(c in label for c in ("，",",","；",";","然后","并且","再点击","并点击")):
+        return None
+    if history:
+        return {"action":"done","reason":"单次点击已执行，请检查结果。","verified":False}
+    matches=[t for t in targets if canonical(t["text"])==label and (t["source"]=="ocr" or t["role"] in INTERACTIVE)]
+    if not matches:
+        equivalents=ALIASES.get(label,())
+        matches=[t for t in targets if canonical(t["text"]) in tuple(canonical(v) for v in equivalents) and (t["source"]=="ocr" or t["role"] in INTERACTIVE)]
+    # If UIA locates the label precisely, prefer it; never pick between duplicates.
+    ui=[t for t in matches if t["source"]=="uia"]
+    matches=ui or matches
+    groups=[]
+    for t in matches:
+        if not any(rect_close(t["rect"],g["rect"]) for g in groups): groups.append(t)
+    if len(groups)!=1:return None
+    return {"action":"click","target":groups[0]["id"],"reason":"本地识屏精确匹配："+groups[0]["text"]}
+
+
+# Small bilingual equivalents used only for explicit, single-control commands.
+ALIASES = {"保存":("save",), "取消":("cancel",), "帮助":("help",), "应用":("apply","apply changes"),
+           "确定":("ok",), "关闭":("close",), "下一步":("next",), "上一步":("back",), "搜索":("search",)}
+def exact_input(goal, targets, history=()):
+    m=re.fullmatch(r"(?:请\s*)?(?:在当前(?:编辑框|输入框)\s*)?输入\s*[“\"‘'](.{1,500})[”\"’'](?:[，,]?\s*(?:文字出现后)?停止)?[。]?",goal.strip(),re.S)
+    if not m:return None
+    if history:return {"action":"done","reason":"单次文字输入已执行，请核对实际结果。","verified":False}
+    return {"action":"type","text":m.group(1),"reason":"用户明确要求输入指定文字"}
+
+def exact_plan(goal, targets, history=()):
+    return exact_click(goal,targets,history) or exact_input(goal,targets,history)
+
+
+def single_control_goal(goal):
+    g=canonical(goal)
+    if any(x in g for x in ("然后","接着","再点击","并输入","输入","滚动","快捷键","then","type","scroll")):
+        return False
+    return any(x in g for x in ("点击","单击","打开","选择","保存","保留","应用","帮助","取消","关闭","open","click","choose","save","apply","help","cancel","keep"))
+
+def goal_supports_target(goal, label):
+    # Only automatically trust text planner button clicks with positive textual evidence.
+    # Negated or semantically inferred targets require a preview.
+    g=canonical(goal); l=canonical(label)
+    if not l:return False
+    terms={l}
+    for chinese, english in ALIASES.items():
+        if l==canonical(chinese) or l in tuple(canonical(v) for v in english):
+            terms.add(canonical(chinese)); terms.update(canonical(v) for v in english)
+    for term in terms:
+        if term and re.search(r"(?:不要|别|不许|禁止|不点击|不选|donot|don't|not|never)"+re.escape(term),g):
+            return False
+    return any(term and term in g for term in terms)
+
+def select_targets(goal, targets, limit=32):
+    g=canonical(goal)
+    def rank(t):
+        s=canonical(t["text"])
+        match=bool(s and s in g) or bool(g and g in s)
+        return (int(match),int(t["focused"]),int(t["source"]=="uia" and t["role"] in INTERACTIVE),int(t["source"]=="ocr" and t["role"]=="phrase"))
+    return sorted(targets,key=rank,reverse=True)[:limit]
+
+def target_payload(goal,targets):
+    items=select_targets(goal,targets)
+    # IDs are selected by the model; the app, not the model, owns coordinates.
+    return [{"id":t["id"],"role":t["role"],"label":t["text"][:48],"focused":True} if t["focused"]
+            else {"id":t["id"],"role":t["role"],"label":t["text"][:48]} for t in items]
+
+def vision_image(image, box, limit=896):
+    crop=image.crop(box)
+    crop.thumbnail((limit,limit),Image.Resampling.LANCZOS)
+    return png_b64(crop),crop.size
+
+def resolve_action(result, targets, box, vision=False):
+    if not isinstance(result,dict):
+        raise ValueError("模型没有返回 JSON 对象")
+    action=dict(result)
+    kind=action.get("action")
+    if kind in ("click","scroll"):
+        found=next((t for t in targets if t["id"]==action.get("target")),None)
+        if found:
+            if found["source"]=="uia" and found["role"] not in INTERACTIVE and kind=="click":
+                raise ValueError("目标不是可点击控件")
+            r=found["rect"]
+            action["x"],action["y"]=(r[0]+r[2])//2,(r[1]+r[3])//2
+            action["evidence"] = found
+        elif vision:
+            x,y=action.get("x"),action.get("y")
+            if type(x) is not int or type(y) is not int or not (0<=x<=1000 and 0<=y<=1000):
+                raise ValueError("视觉模型未返回明确的 0～1000 整数坐标，拒绝猜测")
+            x0,y0,x1,y1=box
+            action["x"]=x0+min(x1-x0-1,round(x*(x1-x0-1)/1000))
+            action["y"]=y0+min(y1-y0-1,round(y*(y1-y0-1)/1000))
+            action["manual_only"]=True
+        else:
+            raise ValueError("模型未选择有效控件 ID，拒绝猜测像素坐标")
+    elif kind=="type":
+        if not isinstance(action.get("text"),str):raise ValueError("输入文字格式错误")
+        if not any(t["source"]=="uia" and t["role"]=="Edit" and t["focused"] for t in targets):
+            action["manual_only"]=True
+    elif kind=="key":
+        if not isinstance(action.get("keys"),list):raise ValueError("按键格式错误")
+        if vision:action["manual_only"]=True
+    elif kind not in ("done","error","vision"):
+        raise ValueError("不支持的模型动作")
+    return action
+
+def screen_still_matches(old, new, action):
+    if old.size!=new.size:return False
+    if action.get("action") not in ("click","scroll"):return True
+    x,y=action["x"],action["y"]
+    r=action.get("evidence",{}).get("rect")
+    if r:
+        box=(max(0,r[0]),max(0,r[1]),min(old.width,r[2]),min(old.height,r[3]))
+    else:
+        box=(max(0,x-30),max(0,y-30),min(old.width,x+30),min(old.height,y+30))
+    if box[2]<=box[0] or box[3]<=box[1]:return False
+    diff=ImageChops.difference(old.crop(box).convert("RGB"),new.crop(box).convert("RGB"))
+    return sum(ImageStat.Stat(diff).mean)/3<=14

@@ -1,31 +1,41 @@
 @echo off
 setlocal
 cd /d "%~dp0"
-set "OLLAMA_HOST=127.0.0.1:11434"
+rem Dedicated LOCAL service; never re-use the regular CUDA server.
+set "OLLAMA_HOST=127.0.0.1:11435"
 set "OLLAMA_MODELS=%CD%\models"
-curl.exe -fsS http://127.0.0.1:11434/api/tags >nul 2>nul && goto model
-if exist "ollama\ollama.exe" goto serve
-echo Downloading Ollama for Windows x64...
-curl.exe -fL --retry 3 -o ollama-download.zip https://github.com/ollama/ollama/releases/download/v0.40.26/ollama-windows-amd64.zip || goto fail
-powershell -NoProfile -Command "if ((Get-FileHash 'ollama-download.zip').Hash -ne '29af00634c3e9122d0c48bc4973b96b5a1fd62ce359b0a25043c36c522bfc891') {exit 1}" || goto fail
-if not exist ollama mkdir ollama
-tar.exe -xf ollama-download.zip -C ollama || goto fail
-:serve
-start "ZDesk Ollama" /min "ollama\ollama.exe" serve
-curl.exe -fsS --retry 15 --retry-connrefused --retry-delay 1 http://127.0.0.1:11434/api/tags >nul || goto fail
+set "CUDA_VISIBLE_DEVICES=-1"
+set "OLLAMA_VULKAN=1"
+set "OLLAMA_NO_CLOUD=1"
+set "OLLAMA_KEEP_ALIVE=10m"
+set "OLLAMA_MAX_LOADED_MODELS=1"
+set "OLLAMA_NUM_PARALLEL=1"
+if not exist "ollama\ollama.exe" goto missing
+curl.exe --noproxy "*" -fsS http://127.0.0.1:11435/api/tags >nul 2>nul && goto model
+start "ZDesk local Ollama" /min "ollama\ollama.exe" serve
+curl.exe --noproxy "*" -fsS --retry 20 --retry-connrefused --retry-delay 1 http://127.0.0.1:11435/api/tags >nul || goto fail
 :model
-echo Checking local vision model...
-curl.exe -fsS http://127.0.0.1:11434/api/tags | findstr /L /C:"qwen2.5vl:3b" >nul && goto launch
-echo Downloading vision model (3.2 GB)...
-curl.exe -fS http://127.0.0.1:11434/api/pull -H "Content-Type: application/json" -d "{\"model\":\"qwen2.5vl:3b\",\"stream\":false}" || goto fail
-:launch
-if exist ZDesk.exe (
+curl.exe --noproxy "*" -fsS http://127.0.0.1:11435/api/tags | findstr /L /C:"qwen2.5vl:3b" >nul || goto missingmodel
+if exist "agent.py" (
+ python -B -c "import tkinter; from PIL import ImageGrab" || goto pythonfail
+ python -B agent.py
+) else if exist "ZDesk.exe" (
  start "" ZDesk.exe
-) else (
- python agent.py
-)
+) else goto fail
 exit /b
+:missing
+echo Local Ollama runtime missing. Install it deliberately before offline use.
+pause
+exit /b 1
+:missingmodel
+echo Local qwen2.5vl:3b model missing. Download it deliberately before offline use. No automatic cloud requests.
+pause
+exit /b 1
+:pythonfail
+echo Python Tk/Pillow missing. Install the local dependencies before launching.
+pause
+exit /b 1
 :fail
-echo Startup failed. Check network and disk space, then retry.
+echo Local ZDesk startup failed. Check localhost port 11435 and model files.
 pause
 exit /b 1
