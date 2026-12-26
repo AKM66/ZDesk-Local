@@ -9,6 +9,7 @@ import re
 import subprocess
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from PIL import Image, ImageChops, ImageGrab, ImageStat
 
@@ -19,7 +20,7 @@ from ctypes import wintypes
 USER.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
 USER.GetWindowRect.restype = wintypes.BOOL
 
-MAX_TARGETS = 180
+MAX_TARGETS = 260
 INTERACTIVE = {"Button", "MenuItem", "Edit", "ComboBox", "CheckBox", "RadioButton", "Hyperlink", "TabItem", "TreeItem", "ListItem", "DataItem", "SplitButton", "Slider", "Spinner", "ToggleButton"}
 
 def png_b64(image):
@@ -111,11 +112,11 @@ def make_targets(data, box):
     uia=data.get("uia") or []
     ocr=data.get("ocr") or []
     # UIA is already absolute; OCR rectangles are relative to the crop.
-    for source, items in (("uia",uia),("ocr",ocr+merge_ocr_cjk(ocr))):
-        for obj in items:
+    for source, items in (("uia",uia),("ocr",[x for x in ocr if x.get("role")=="region"]+merge_ocr_cjk(ocr)+ocr)):
+        for obj in items[:(140 if source=="uia" else 220)]:
             label=str(obj.get("text","")).strip()[:100]
             role=str(obj.get("role",""))[:30]
-            if not label and not (source=="uia" and role=="Edit"):
+            if not label and not (source=="uia" and role in ("Edit","Document")):
                 continue
             r=obj.get("rect")
             if source=="ocr" and isinstance(r,list) and len(r)==4:
@@ -124,15 +125,74 @@ def make_targets(data, box):
             if not r: continue
             if any(canonical(label)==canonical(t["text"]) and rect_close(r,t["rect"]) and t["source"]==source for t in all_items):
                 continue
-            all_items.append(dict(source=source,text=label,role=role,rect=r,focused=bool(obj.get("focused",False))))
+            all_items.append(dict(source=source,text=label,role=role,rect=r,focused=bool(obj.get("focused",False)),editable=bool(obj.get("editable",role=="Edit"))))
             if len(all_items)>=MAX_TARGETS:break
         if len(all_items)>=MAX_TARGETS:break
     return [dict(t,id=("U" if t["source"]=="uia" else "O")+str(i+1)) for i,t in enumerate(all_items)]
 
-def inspect_frame(hwnd, image, box, only_uia=False):
+def candidate_regions(image, limit=6):
+    """Find compact flat-color panels (common buttons/tabs) at low resolution.
+    OCR is run on these regions at higher resolution, rather than attempting
+    to infer text from colors or guessing coordinates.
+    """
+    small=image.copy()
+    small.thumbnail((340,240),Image.Resampling.BILINEAR)
+    small=small.quantize(colors=20)
+    w,h=small.size; pixels=list(small.getdata()); visited=bytearray(w*h)
+    scale_x=image.width/w;scale_y=image.height/h
+    candidates=[]
+    for i in range(w*h):
+        if visited[i]:continue
+        visited[i]=1; color=pixels[i]; stack=[i]
+        left=right=i%w; top=bottom=i//w; count=0
+        while stack:
+            j=stack.pop();x=j%w;y=j//w;count+=1
+            left=min(left,x);right=max(right,x);top=min(top,y);bottom=max(bottom,y)
+            for k in (j-1 if x else -1,j+1 if x<w-1 else -1,j-w if y else -1,j+w if y<h-1 else -1):
+                if k>=0 and not visited[k] and pixels[k]==color:
+                    visited[k]=1;stack.append(k)
+        rw=right-left+1;rh=bottom-top+1
+        pw=rw*scale_x;ph=rh*scale_y
+        if not (35<=pw<=image.width*.75 and 16<=ph<=image.height*.4 and 1.2<=pw/ph<=15 and count>=rw*rh*.45):continue
+        pad=max(4,round(ph*.17))
+        r=(max(0,round(left*scale_x)-pad),max(0,round(top*scale_y)-pad),
+           min(image.width,round((right+1)*scale_x)+pad),min(image.height,round((bottom+1)*scale_y)+pad))
+        candidates.append((count,r))
+    candidates.sort(reverse=True)
+    out=[]
+    for _,r in candidates:
+        if not any(rect_close(r,x) for x in out):out.append(r)
+        if len(out)>=limit:break
+    return out
+
+def region_ocr(crop):
+    regions=candidate_regions(crop)
+    def read_region(box):
+        x0,y0,x1,y1=box
+        patch=crop.crop(box)
+        scale=max(1,min(3,180/patch.height,2000/patch.width))
+        if scale>1:patch=patch.resize((round(patch.width*scale),round(patch.height*scale)),Image.Resampling.LANCZOS)
+        sx=patch.width/(x1-x0);sy=patch.height/(y1-y0)
+        try:rows=probe(0,patch).get("ocr",[])
+        except Exception:return []
+        result=[]
+        for item in rows:
+            r=item.get("rect")
+            if not isinstance(r,list) or len(r)!=4:continue
+            if item.get("role")=="line":
+                item=dict(item,role="region")
+            result.append(dict(item,rect=[round(r[0]/sx)+x0,round(r[1]/sy)+y0,round(r[2]/sx)+x0,round(r[3]/sy)+y0]))
+        return result
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        return [item for batch in pool.map(read_region,regions) for item in batch]
+
+def inspect_frame(hwnd, image, box, only_uia=False, deep=False):
     st=time.perf_counter()
     try:
-        data=probe(hwnd,None if only_uia else image.crop(box))
+        crop=None if only_uia else image.crop(box)
+        data=probe(hwnd,crop)
+        if deep and crop is not None:
+            data["ocr"]=region_ocr(crop)+list(data.get("ocr") or [])
         return make_targets(data,box), list(data.get("errors") or []), time.perf_counter()-st
     except Exception as e:
         return [],["本地识屏不可用："+str(e)],time.perf_counter()-st
@@ -157,6 +217,7 @@ def exact_click(goal, targets, history=()):
     for t in matches:
         if not any(rect_close(t["rect"],g["rect"]) for g in groups): groups.append(t)
     if len(groups)!=1:return None
+    if groups[0]["source"]=="ocr" and groups[0]["role"]=="line":return None
     return {"action":"click","target":groups[0]["id"],"reason":"本地识屏精确匹配："+groups[0]["text"]}
 
 
@@ -203,9 +264,72 @@ def select_targets(goal, targets, limit=32):
 
 def target_payload(goal,targets):
     items=select_targets(goal,targets)
-    # IDs are selected by the model; the app, not the model, owns coordinates.
-    return [{"id":t["id"],"role":t["role"],"label":t["text"][:48],"focused":True} if t["focused"]
-            else {"id":t["id"],"role":t["role"],"label":t["text"][:48]} for t in items]
+    # Coordinates are evidence for disambiguation, not model-generated action coordinates.
+    result=[]
+    for t in items:
+        x0,y0,x1,y1=t["rect"]
+        item={"id":t["id"],"role":t["role"],"label":t["text"][:64],"source":t["source"],
+              "center":[(x0+x1)//2,(y0+y1)//2]}
+        if t["focused"]:item["focused"]=True
+        result.append(item)
+    return result
+
+def chat_evidence(targets, limit=45):
+    major={"region","line","Button","MenuItem","Edit","TabItem","Text","Document","Hyperlink","ComboBox","CheckBox"}
+    ordered=sorted(targets,key=lambda x:(x.get("role") in major, len(x.get("text",""))),reverse=True)
+    labels=[];seen=set()
+    for item in ordered:
+        value=item.get("text","").strip()
+        # Preserve Latin words; remove spacing introduced between CJK glyphs.
+        value=re.sub(r"(?<=[\u3400-\u9fff])\s+(?=[\u3400-\u9fff：，。！？])","",value)
+        value=re.sub(r"(?<=[：，。！？])\s+(?=[\u3400-\u9fff])","",value)
+        norm=canonical(value)
+        if not norm or norm in seen:continue
+        if item.get("role") not in major and (len(norm)==1 or any(norm in x for x in seen)):continue
+        seen.add(norm);labels.append(value[:100])
+        if len(labels)>=limit:break
+    return labels
+
+def evidence_answer(question, targets):
+    """Answer explicit visible field/button questions without generative guessing.
+    This is read-only: a matching visible button is never clicked here.
+    """
+    labels=chat_evidence(targets)
+    clauses=[x.strip() for x in re.split(r"[？?。；;]",question) if x.strip()]
+    answers=[]
+    for clause in clauses:
+        q=canonical(clause)
+        if q in ("简短回答","请简短回答","直接回答","请直接回答"):continue
+        if not q:continue
+        found=[]
+        if any(x in q for x in ("是什么","多少","怎么样","如何","什么状态")):
+            for text in labels:
+                m=re.fullmatch(r"([^:：]{1,35})[:：]\s*(.{1,80})",text)
+                if m and canonical(m.group(1)) in q:
+                    found.append(m.group(1)+"："+m.group(2))
+            if len(set(found))==1:
+                answers.append(found[0]);continue
+        if any(x in q for x in ("哪个按钮","哪一个按钮","点哪里","点击哪里","哪个控件")):
+            options={}
+            for t in targets:
+                if t.get("role") not in ("Button","MenuItem","Hyperlink","TabItem","region"):continue
+                text=t.get("text","");norm=canonical(text)
+                if len(norm)>1 and norm in q:
+                    options.setdefault(norm,[]).append(t)
+            if len(options)==1:
+                label,items=next(iter(options.items()))
+                locations=[]
+                for item in items:
+                    if not any(rect_close(item["rect"],x) for x in locations):locations.append(item["rect"])
+                if len(locations)==1:
+                    answers.append("可选择屏幕上的“"+label+"”按钮。");continue
+        # Unknown clause: use the model rather than invent a deterministic answer.
+        return None
+    return "\n".join(answers) if answers else None
+
+def focused_edit(targets):
+    return any(t["source"]=="uia" and t.get("editable",t["role"]=="Edit") and t["focused"] for t in targets)
+
 
 def vision_image(image, box, limit=896):
     crop=image.crop(box)
@@ -237,7 +361,7 @@ def resolve_action(result, targets, box, vision=False):
             raise ValueError("模型未选择有效控件 ID，拒绝猜测像素坐标")
     elif kind=="type":
         if not isinstance(action.get("text"),str):raise ValueError("输入文字格式错误")
-        if not any(t["source"]=="uia" and t["role"]=="Edit" and t["focused"] for t in targets):
+        if not focused_edit(targets):
             action["manual_only"]=True
     elif kind=="key":
         if not isinstance(action.get("keys"),list):raise ValueError("按键格式错误")

@@ -14,8 +14,8 @@ try {
         if ($null -ne $root) { $queue.Enqueue($root) }
         $seen = 0
         $timer = [Diagnostics.Stopwatch]::StartNew()
-        $controls = @('Button','MenuItem','Edit','ComboBox','CheckBox','RadioButton','Hyperlink','TabItem','TreeItem','ListItem','DataItem','Text','SplitButton','Slider','Spinner','ToggleButton')
-        while ($queue.Count -gt 0 -and $seen -lt 420 -and $uia.Count -lt 120 -and $timer.ElapsedMilliseconds -lt 1800) {
+        $controls = @('Button','MenuItem','Edit','ComboBox','CheckBox','RadioButton','Hyperlink','TabItem','TreeItem','ListItem','DataItem','Text','Document','SplitButton','Slider','Spinner','ToggleButton')
+        while ($queue.Count -gt 0 -and $seen -lt 650 -and $uia.Count -lt 140 -and $timer.ElapsedMilliseconds -lt 1800) {
             $e = $queue.Dequeue(); $seen++
             try {
                 $c = $e.Current
@@ -36,8 +36,16 @@ try {
                 $name = [string]$c.Name
                 if ($controls -contains $role -and -not $c.IsOffscreen -and -not $c.IsPassword -and $c.IsEnabled) {
                     $b=$c.BoundingRectangle
-                    if (-not $b.IsEmpty -and $b.Width -gt 2 -and $b.Height -gt 2 -and ($name.Length -gt 0 -or $role -eq 'Edit')) {
-                        $uia.Add([ordered]@{source='uia';text=$name.Substring(0,[Math]::Min(100,$name.Length));role=$role;rect=@([int]$b.Left,[int]$b.Top,[int]$b.Right,[int]$b.Bottom);focused=[bool]$c.HasKeyboardFocus})
+                    if (-not $b.IsEmpty -and $b.Width -gt 2 -and $b.Height -gt 2 -and ($name.Length -gt 0 -or $role -in @('Edit','Document'))) {
+                        $editable=$false
+                        if ($role -in @('Edit','Document')) {
+                            try {
+                                $vp=$null
+                                if ($e.TryGetCurrentPattern([Windows.Automation.ValuePattern]::Pattern,[ref]$vp)) { $editable=-not $vp.Current.IsReadOnly }
+                                elseif ($role -eq 'Edit') { $editable=$true }
+                            } catch {}
+                        }
+                        $uia.Add([ordered]@{source='uia';text=$name.Substring(0,[Math]::Min(100,$name.Length));role=$role;rect=@([int]$b.Left,[int]$b.Top,[int]$b.Right,[int]$b.Bottom);focused=[bool]$c.HasKeyboardFocus;editable=$editable})
                     }
                 }
                 $child=$walker.GetFirstChild($e)
@@ -81,14 +89,14 @@ try {
                         $b=$word.BoundingRect
                         $left=[Math]::Min($left,$b.X); $top=[Math]::Min($top,$b.Y)
                         $right=[Math]::Max($right,$b.X+$b.Width); $bottom=[Math]::Max($bottom,$b.Y+$b.Height)
-                        if ($ocr.Count -lt 100 -and $word.Text.Length -gt 0) {
+                        if ($ocr.Count -lt 200 -and $word.Text.Length -gt 0) {
                             $ocr.Add([ordered]@{source='ocr';text=[string]$word.Text;role='word';rect=@([int]$b.X,[int]$b.Y,[int]($b.X+$b.Width),[int]($b.Y+$b.Height))})
                         }
                     }
-                    if ($words.Count -gt 1 -and $ocr.Count -lt 120 -and $line.Text.Length -le 80) {
+                    if ($words.Count -gt 1 -and $ocr.Count -lt 220 -and $line.Text.Length -le 80) {
                         $ocr.Add([ordered]@{source='ocr';text=[string]$line.Text;role='line';rect=@([int]$left,[int]$top,[int]$right,[int]$bottom)})
                     }
-                    if ($ocr.Count -ge 120) { break }
+                    if ($ocr.Count -ge 220) { break }
                 }
             } finally { $bmp.Dispose() }
         } finally { $ras.Dispose(); $ms.Dispose() }
