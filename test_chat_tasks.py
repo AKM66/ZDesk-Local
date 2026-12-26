@@ -70,6 +70,38 @@ class ChatTasksTests(unittest.TestCase):
         ImageDraw.Draw(im).rectangle((40,120,180,175),fill="#346aa0")
         regions=screen.candidate_regions(im)
         self.assertTrue(any(x0<=40 and x1>=180 and y0<=120 and y1>=175 for x0,y0,x1,y1 in regions))
+    def test_unified_action_routing(self):
+        for query in ("打开deepseek网页版","帮我打开 DeepSeek 网页版","打开GitHub","打开微信","打开记事本并输入“你好”"):
+            self.assertEqual(tasks.route_intent(query),"action")
+        self.assertEqual(tasks.route_intent("怎么打开deepseek网页版"),"chat")
+        self.assertEqual(tasks.route_intent("打开文件是什么意思"),"chat")
+        self.assertEqual(tasks.route_intent("你好"),"chat")
+        self.assertEqual(tasks.route_intent("看一下当前屏幕"),"screen")
+        app=agent.App.__new__(agent.App);app.goal=MagicMock();app.goal.get.return_value="打开deepseek网页版";app.start=MagicMock()
+        app.start_chat()
+        app.start.assert_called_once_with(True)
+    def test_local_url_tool(self):
+        request=tasks.direct_request("打开deepseek网页版")
+        self.assertEqual(request["url"],"https://chat.deepseek.com/")
+        with patch("agent.os.startfile") as browser,patch("agent.ask_chat") as model,patch("agent.ask_model") as planner:
+            result=agent.launch_system(request)
+            browser.assert_called_once_with("https://chat.deepseek.com/")
+            self.assertIn("已请求",result)
+            model.assert_not_called();planner.assert_not_called()
+        self.assertEqual(tasks.direct_request("打开 https://example.org")["url"],"https://example.org")
+        self.assertIsNone(tasks.safe_web_url("javascript:alert(1)"))
+        self.assertIsNone(tasks.safe_web_url("https://user:pass@example.org"))
+        self.assertIsNone(tasks.direct_request("打开cmd.exe"))
+        self.assertEqual(tasks.direct_request("打开未知网站")["kind"],"unknown_web")
+    def test_installed_app_exact_choice(self):
+        rows=[{"Name":"Visual Studio Code","AppID":"code-id"},{"Name":"Visual Studio Code Help","AppID":"help-id"}]
+        self.assertEqual(tasks.choose_installed("VS Code",rows)["AppID"],"code-id")
+        self.assertIsNone(tasks.choose_installed("Visual",rows))
+        self.assertIsNone(tasks.choose_installed("Test",[{"Name":"Test","AppID":"a"},{"Name":"Test","AppID":"b"}]))
+    def test_search_and_folder(self):
+        self.assertIn("www.baidu.com/s?wd=",tasks.direct_request("百度搜索STM32")["url"])
+        self.assertEqual(tasks.direct_request("打开E盘")["path"],"E:/")
+        self.assertEqual(tasks.direct_request("打开文件夹 E:/zd")["kind"],"open_folder")
     def test_explicit_sequence_dispatch(self):
         app=agent.App.__new__(agent.App)
         app.generation=1;app.automatic=True;app.steps=tasks.parse_steps("打开记事本并输入“hello”")

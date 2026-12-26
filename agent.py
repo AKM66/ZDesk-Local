@@ -1,4 +1,4 @@
-import base64, ctypes, io, json, os, subprocess, threading, time, urllib.request, urllib.error
+import base64, ctypes, io, json, os, re, subprocess, threading, time, urllib.request, urllib.error, webbrowser
 from pathlib import Path
 import tkinter as tk
 from tkinter import messagebox, scrolledtext, ttk
@@ -210,6 +210,59 @@ def ask_chat(history, on_delta, cancelled=lambda:False, image=None, targets=(), 
                     raise RuntimeError("Ollama %d: %s"%(exc.code,exc.read().decode("utf-8","replace")[:500])) from exc
                 CPU_FALLBACK=True;payload["options"]["num_gpu"]=0
 
+def installed_apps():
+    # Fixed PowerShell inventory command. No user/model text is interpreted as code.
+    cmd="[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false); @(Get-StartApps | Select-Object Name,AppID) | ConvertTo-Json -Compress"
+    r=subprocess.run(["powershell.exe","-NoLogo","-NoProfile","-NonInteractive","-Command",cmd],
+                     capture_output=True,encoding="utf-8",errors="replace",timeout=8,
+                     creationflags=getattr(subprocess,"CREATE_NO_WINDOW",0))
+    if r.returncode:raise RuntimeError("无法读取 Windows 已安装应用")
+    rows=json.loads(r.stdout.strip())
+    return rows if isinstance(rows,list) else [rows]
+
+def launch_system(request,cancelled=lambda:False):
+    """Execute a user-derived, validated local tool; report launch dispatch honestly."""
+    if cancelled():return ""
+    kind=request["kind"]
+    label=request["label"]
+    if kind=="open_url":
+        url=tasks.safe_web_url(request["url"])
+        if not url:raise RuntimeError("网址格式不安全或无法识别，请提供 http/https 网址。")
+        if cancelled():return ""
+        os.startfile(url)
+        return "已请求默认浏览器打开："+url+"（网页加载由浏览器负责）"
+    if kind=="unknown_web":
+        return "没有找到“"+label+"”的确定网址，请直接告诉我网址，我就能打开。"
+    if kind=="open_browser":
+        if not webbrowser.open("about:blank",new=2):raise RuntimeError("没有找到可用的默认浏览器")
+        return "已请求打开默认浏览器。"
+    if kind in ("open_folder","open_known_folder"):
+        path=Path(request["path"]) if kind=="open_folder" else Path.home()/request["folder"]
+        if not path.is_absolute() or not path.is_dir():raise RuntimeError("没有找到这个文件夹："+str(path))
+        if cancelled():return ""
+        os.startfile(str(path))
+        return "已请求打开文件夹："+str(path)
+    if kind=="open_builtin":
+        exe=Path(os.environ["SystemRoot"])/"System32"/tasks.APPS[request["app"]][0]
+        if cancelled():return ""
+        subprocess.Popen([str(exe)],shell=False)
+        return "已启动："+label
+    if kind=="open_installed":
+        found=tasks.choose_installed(request["name"],installed_apps())
+        if not found:raise RuntimeError("没有唯一匹配的已安装应用："+label+"。请告诉我开始菜单中的准确名称。")
+        appid=str(found["AppID"])
+        if cancelled():return ""
+        # Windows inventory, not arbitrary requested command-line arguments.
+        path=Path(appid)
+        if path.is_absolute() and path.is_file() and path.suffix.casefold()==".exe":
+            subprocess.Popen([str(path)],shell=False)
+        elif re.fullmatch(r"[A-Za-z0-9_.!{}\\-]{1,350}",appid) and not re.search(r"\.(?:cmd|bat|ps1|vbs|js|reg|msi|chm|msc|url)$",appid,re.I):
+            exe=Path(os.environ["SystemRoot"])/"explorer.exe"
+            subprocess.Popen([str(exe),"shell:AppsFolder\\"+appid],shell=False)
+        else:raise RuntimeError("该开始菜单条目不是受支持的应用启动项。")
+        return "已请求启动："+str(found["Name"])
+    raise RuntimeError("不支持的系统工具")
+
 def compact_history(a):
     return {key:a[key] for key in ("action","x","y","target","text","keys","amount") if key in a}
 
@@ -235,7 +288,7 @@ class App:
         self.last_hwnd=None
         root.title("桌助 ZD - 全本地混合识屏")
         root.geometry("860x850")
-        tk.Label(root,text="文字聊天 / 看屏问答 / 一句话执行；聊天不会操作电脑。").pack(anchor="w",padx=8)
+        tk.Label(root,text="输入一条消息即可：闲聊、看屏或操作指令自动分流。").pack(anchor="w",padx=8)
         self.chat_view=scrolledtext.ScrolledText(root,height=10,state="disabled",wrap="word")
         self.chat_view.pack(fill="x",padx=8,pady=4)
         self.chat_view.tag_config("user",foreground="#245b94")
@@ -247,7 +300,7 @@ class App:
         self.goal.bind("<Shift-Return>",lambda event:None)
         row=tk.Frame(root)
         row.pack(fill="x",padx=8,pady=4)
-        self.chat_send=tk.Button(row,text="发送聊天",command=self.start_chat)
+        self.chat_send=tk.Button(row,text="发送 / 执行",command=self.start_chat)
         self.chat_send.pack(side="left",padx=2)
         self.chat_screen=tk.Button(row,text="看屏问答",command=lambda:self.start_chat(True))
         self.chat_screen.pack(side="left",padx=2)
@@ -308,6 +361,11 @@ class App:
         goal=self.goal.get("1.0","end").strip()
         if not goal or len(goal)>2000:
             self.log("请输入 1 到 2000 字的消息。");return
+        if not view_screen:
+            intent=tasks.route_intent(goal)
+            if intent=="action":
+                self.start(True);return
+            if intent=="screen":view_screen=True
         self.generation+=1
         self.automatic=self.resume_auto=False
         self.chat_busy=True
@@ -407,7 +465,7 @@ class App:
             return
         self.automatic=automatic
         self.resume_auto=False
-        self.steps=tasks.parse_steps(goal) if automatic else None
+        self.steps=tasks.parse_steps(tasks.command_text(goal)) if automatic else None
         self.step_index=0
         self.open_app=None
         self.expected_pid=None
@@ -421,12 +479,32 @@ class App:
         self.set_controls(True)
         self.preview.config(image="")
         self.fill_picker([])
+        direct=tasks.direct_request(goal) if automatic else None
+        if direct:
+            # A system tool does not need the screen, focus or the LLM.
+            self.log("正在执行本地系统操作…")
+            self.automatic=False
+            generation=self.generation
+            threading.Thread(target=self.system_worker,args=(generation,direct),daemon=True).start()
+            return
+        if automatic and tasks.route_intent(goal)=="action" and re.match(r"^(?:打开|访问|进入|启动|运行)",tasks.command_text(goal)) and self.steps is None:
+            self.finish("这个打开指令还无法安全分解。请指定网址、已安装应用名或明确的连续步骤。");return
         if automatic:
             USER.GetAsyncKeyState(0x77)
             self.root.after(50,self.check_stop,self.generation)
         self.own_hwnd=USER.GetAncestor(self.root.winfo_id(),2)
         self.root.withdraw()
         self.root.after(300,self.take_if_current,self.generation)
+    def system_worker(self,generation,request):
+        try:
+            result=launch_system(request,lambda:generation!=self.generation)
+            self.root.after(0,self.system_finished,generation,result)
+        except Exception as exc:
+            self.root.after(0,self.system_finished,generation,"操作未完成："+str(exc))
+    def system_finished(self,generation,result):
+        if generation!=self.generation:return
+        if self.goal.get("1.0","end").strip()==self.task:self.goal.delete("1.0","end")
+        self.finish(result)
     def check_stop(self,generation):
         if generation!=self.generation or not self.automatic:return
         if USER.GetAsyncKeyState(0x77)&0x8000:self.finish("已通过 F8 停止。")
