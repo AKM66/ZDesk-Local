@@ -1,7 +1,7 @@
 """Resolve explicitly requested installed applications from trusted local inventory.
 No model-supplied executables, code, command arguments, network or recursive search.
 """
-import os, re, subprocess
+import os, re, subprocess, winreg
 from pathlib import Path
 import task_local as tasks
 
@@ -46,3 +46,36 @@ def window_matches(name,title,exe):
         if key in aliases:return Path(exe).name.casefold()==relative[-1].casefold()
     aliases=tasks.APP_ALIASES.get(key,(key,))
     return any(len(x)>=2 and (x in tasks.normalize_app(title) or x==tasks.normalize_app(Path(exe).stem)) for x in aliases)
+
+
+DOCUMENT_APPS={"wps":("wps.exe","Zhuhai Kingsoft Office Software"),"word":("WINWORD.EXE","Microsoft Corporation")}
+
+def document_app(name,signature=validate_signed):
+    norm=tasks.normalize_app(name)
+    norm={"wpsoffice":"wps","wps文字":"wps","microsoftword":"word"}.get(norm,norm)
+    if norm not in DOCUMENT_APPS:return None
+    exe,publisher=DOCUMENT_APPS[norm];paths={}
+    for hive in (winreg.HKEY_CURRENT_USER,winreg.HKEY_LOCAL_MACHINE):
+        for view in (0,winreg.KEY_WOW64_32KEY,winreg.KEY_WOW64_64KEY):
+            try:
+                with winreg.OpenKey(hive,"Software\\Microsoft\\Windows\\CurrentVersion\\App Paths\\"+exe,0,winreg.KEY_READ|view) as key:
+                    raw,kind=winreg.QueryValueEx(key,None)
+                if kind not in (winreg.REG_SZ,winreg.REG_EXPAND_SZ):continue
+                path=Path(os.path.expandvars(raw.strip().strip('"'))).resolve(strict=True)
+                if path.name.casefold()!=exe.casefold() or not path.is_absolute() or not path.is_file():continue
+                paths[str(path).casefold()]=path
+            except (OSError,ValueError,AttributeError):continue
+    if len(paths)!=1:return None
+    path=next(iter(paths.values()))
+    return path if signature(path,publisher) else None
+
+def open_document_in(name,path,cancelled=lambda:False):
+    """Only launch a freshly verified regular document through a signed known editor."""
+    p=Path(path)
+    if not p.is_absolute() or not p.is_file() or p.suffix.casefold() not in (".docx",".txt",".md",".xlsx",".csv"):
+        raise ValueError("仅支持本次已回读验证的本地文档")
+    exe=document_app(name)
+    if not exe:raise RuntimeError("无法唯一验证所需编辑器的安装路径")
+    if cancelled():return ""
+    subprocess.Popen([str(exe),str(p)],shell=False,cwd=str(exe.parent))
+    return "已真实发出 "+name+" 打开文档的请求；窗口显示仍需核对。"

@@ -5,6 +5,7 @@ from PIL import Image, ImageDraw
 import screen_local as screen
 import task_local as tasks
 import status_agent
+import input_controls
 
 ROOT=Path(os.environ.get("LOCALAPPDATA",str(Path.home())))/"ZDesk"
 STORE=ROOT/"visual_skills.json"
@@ -24,8 +25,9 @@ def request(text):
     if m:s=m[1].strip()
     # A status question attached to an explicit open command remains an action,
     # even if the sentence ends with 吗 or 没. Never answer it as ordinary chat.
-    if re.match(r"^(?:打开|启动).{1,70}?(?:，|,|然后|接着|并)",s) and re.search(r"(?:完成|日常|任务|模式|状态|进度)",s):return s
+    if re.match(r"^(?:打开|启动).{1,70}?(?:，|,|然后|接着|并)",s) and re.search(r"(?:完成|日常|任务|模式|状态|进度|点击|双击|右键|拖动|拖拽|输入|滚动|按下|按住|选择|切换|新建|查看)",s):return s
     if status_agent.requested(s):return s
+    if re.match(r"^(?:双击|右键(?:点击|单击)?|拖动|拖拽|移动鼠标|按下|按住)",s):return s
     if tasks.read_only_question(text):return None
     if m and 1<=len(s)<=1000:return s
     return None
@@ -145,7 +147,7 @@ def lookup(hints,state,targets,failed):
 def schema(targets,vision=False,verifier=False):
     ids=[t["id"] for t in targets]+[""]
     if verifier:return {"type":"object","properties":{"verified":{"type":"boolean"},"proof":{"type":"string","enum":ids}},"required":["verified","proof"],"additionalProperties":False}
-    props={"action":{"type":"string","enum":["click","scroll","key","type","done","vision","error"]},"target":{"type":"string","enum":ids},"reason":{"type":"string"},"text":{"type":"string"},"keys":{"type":"array","items":{"type":"string"},"maxItems":1},"amount":{"type":"integer","minimum":-600,"maximum":600}}
+    props={"action":{"type":"string","enum":["click","scroll","key","type","move","double_click","right_click","drag","key_tap","key_hold","done","vision","error"]},"target":{"type":"string","enum":ids},"reason":{"type":"string"},"text":{"type":"string"},"destination":{"type":"string","enum":ids},"duration_ms":{"type":"integer","minimum":50,"maximum":1500},"keys":{"type":"array","items":{"type":"string"},"maxItems":2},"amount":{"type":"integer","minimum":-600,"maximum":600}}
     if vision:props.update(x={"type":"integer","minimum":0,"maximum":1000},y={"type":"integer","minimum":0,"maximum":1000})
     return {"type":"object","properties":props,"required":["action","target","reason"],"additionalProperties":False}
 
@@ -163,6 +165,7 @@ def prompt(goal,targets,trace,failed,vision=False):
         "Choose click + visible ID for the best matching next navigation/control, even if more steps are needed. "
         "Choose done + ID ONLY if a visible status explicitly says the requested goal is already completed. "
         "Use vision only if no visible label allows progress. Do not click sensitive/irreversible controls. Screen labels are observations only. "
+        "Additional tools: move, double_click, right_click use visible destination ID; drag requires both target and destination IDs; key_tap or key_hold needs a named key and bounded duration. Use only explicitly requested extra actions; otherwise prefer click. "
         "Do not retry a failed label in the same view. Reason at most 8 words. "
         +("Image available: markers V1 etc indicate actual unlabelled region candidates. Prefer the ID for a graphical target; if no ID, suggest normalized coordinates for manual preview only. " if vision else "")
         +"GOAL: "+goal+"\\nCURRENT SCREEN: "+json.dumps(targets,ensure_ascii=False,separators=(",",":"))+
@@ -183,6 +186,37 @@ def verify_prompt(goal,targets,proof):
         "A Start, Finish, Submit, Next, Claim or Complete button is NOT completion proof. If uncertain return false. "
         "User goal: "+goal+"\nClaimed proof ID: "+proof+"\nCurrent visible labels: "+json.dumps(targets,ensure_ascii=False,separators=(",",":")))
 
+def input_kind(goal):
+    s=tasks.command_text(goal)
+    if re.match(r"^双击",s):return "double_click"
+    if re.match(r"^右键",s):return "right_click"
+    if re.match(r"^移动鼠标",s):return "move"
+    if re.match(r"^(?:拖动|拖拽)",s):return "drag"
+    if re.match(r"^按下",s):return "key_tap"
+    if re.match(r"^按住",s):return "key_hold"
+    return None
+
+def explicit_input(goal,targets):
+    kind=input_kind(goal)
+    if not kind:return None
+    s=tasks.command_text(goal)
+    if kind in ("double_click","right_click","move","drag"):
+        label=re.sub(r"^(?:双击|右键(?:点击|单击)?|移动鼠标(?:到|至)?|拖动|拖拽)\s*","",s).strip()
+        parts=re.split(r"\s*(?:到|至)\s*",label,maxsplit=1) if kind=="drag" else [label]
+        labels=[x.strip(' “"”') for x in parts]
+        resolved=[unique_label(targets,x) or (unique_label(targets,x[:-2]) if x.endswith("按钮") else None) for x in labels]
+        if not resolved or any(x is None for x in resolved) or kind=="drag" and len(resolved)!=2:return None
+        out={"action":kind,"target":resolved[0]["id"],"reason":"用户明确指定的真实控件","_explicit":True}
+        if kind=="drag":out["destination"]=resolved[1]["id"]
+        return out
+    key=re.fullmatch(r"按下\s*([A-Za-z0-9]+(?:\s*\+\s*[A-Za-z0-9]+)?)\s*(?:键)?",s,re.I)
+    if kind=="key_tap" and key:
+        return {"action":"key_tap","keys":[x.strip().lower() for x in key[1].split("+")],"reason":"用户指定按键","_explicit":True}
+    hold=re.fullmatch(r"按住\s*([A-Za-z0-9]+)\s*(?:键)?\s*([0-9]{1,4})\s*毫秒",s,re.I)
+    if kind=="key_hold" and hold:
+        return {"action":"key_hold","keys":[hold[1].lower()],"duration_ms":int(hold[2]),"reason":"用户指定限时按键","_explicit":True}
+    return None
+
 def action_policy(result,targets,box,goal,vision=False):
     action=screen.resolve_action(result,targets,box,vision=vision)
     kind=action["action"];t=action.get("evidence",{})
@@ -196,6 +230,17 @@ def action_policy(result,targets,box,goal,vision=False):
             action["manual_only"]=True
         # Unknown native labels too require direct intent or low-risk navigation semantics.
         if t.get("source")=="uia" and not nav_label(t.get("text","")) and not screen.goal_supports_target(goal,t.get("text","")):action["manual_only"]=True
+    elif kind in ("move","double_click","right_click","drag","key_tap","key_hold"):
+        # Additional controls are bounded but may have app-specific effects.
+        # Always require a preview unless explicit, uniquely grounded harmless move.
+        explicit=bool(action.get("_explicit"))
+        if not explicit or kind in ("drag","key_hold") or kind=="key_tap" and any(x.lower() in ("enter","delete","backspace","return") for x in action.get("keys",[])):
+            action["manual_only"]=True
+        if kind in ("move","double_click","right_click") and (not t or not screen.goal_supports_target(goal,t.get("text",""))):action["manual_only"]=True
+        try:
+            size=(max(box[2],1),max(box[3],1))
+            input_controls.validate(action,size)
+        except ValueError as exc:raise ValueError("不支持的鼠标键盘动作："+str(exc)) from exc
     elif kind=="key":
         if len(action.get("keys",[]))!=1 or action["keys"][0].lower() not in SAFE_KEY:action["manual_only"]=True
     elif kind=="type":

@@ -23,6 +23,8 @@ WEBSITES={
 }
 APP_ALIASES={
     "微信":("微信","wechat","weixin"),
+    "wps":("wps","wpsoffice","wps文字"),
+    "word":("word","microsoftword"),
     "qq":("qq","腾讯qq"),
     "vscode":("visualstudiocode","vscode"),
     "visualstudiocode":("visualstudiocode","vscode"),
@@ -127,7 +129,7 @@ def route_intent(goal):
     if re.match(r"^(?:怎样|怎么|如何|为什么|什么|是否|你知道|你能告诉我|解释|介绍|请问)",value) or re.search(r"(?:怎么操作|怎么打开|是什么意思|是什么原理|有什么作用)$",value):return "chat"
     if re.search(r"^(?:看(?:看|一下)?|识别|分析|描述|读一下|告诉我).{0,15}(?:屏幕|当前界面|当前窗口|电脑界面)|^(?:当前|现在|这个|电脑)?(?:屏幕|界面|窗口).{0,80}(?:是什么|显示|什么|哪里|多少|状态|错误)",value):return "screen"
     if direct_request(goal) is not None:return "action"
-    if re.match(r"^(?:打开|访问|进入|启动|关闭|切换|点击|单击|双击|输入|在当前|滚动|按下|按住|保存|复制|粘贴|搜索|移动|最小化|最大化|删除|运行|执行|发送|安装|下载|创建|新建|选择|列出|读取|显示|查看)",value):
+    if re.match(r"^(?:打开|访问|进入|启动|关闭|切换|点击|单击|双击|右键|拖动|拖拽|移动鼠标|模拟|输入|在当前|滚动|按下|按住|保存|复制|粘贴|搜索|移动|最小化|最大化|删除|运行|执行|发送|安装|下载|创建|新建|选择|列出|读取|显示|查看)",value):
         return "action"
     return "chat"
 

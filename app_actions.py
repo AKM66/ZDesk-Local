@@ -60,6 +60,28 @@ def window_executable(hwnd):
     path=window_executable_path(hwnd)
     return Path(path).name.casefold() if path else ""
 
+def document_window(path,exe_path):
+    """Find a visible window that actually names the newly created document.
+    Never focuses windows or reveals titles unrelated to this file.
+    """
+    expected=os.path.normcase(os.path.normpath(str(exe_path)))
+    file=Path(path)
+    hits=[]
+    U.IsWindowVisible.argtypes=[w.HWND];U.IsWindowVisible.restype=w.BOOL
+    U.GetWindowTextW.argtypes=[w.HWND,w.LPWSTR,c.c_int];U.GetWindowTextW.restype=c.c_int
+    callback_type=c.WINFUNCTYPE(w.BOOL,w.HWND,w.LPARAM)
+    @callback_type
+    def check(hwnd,param):
+        if not U.IsWindowVisible(hwnd):return True
+        title=c.create_unicode_buffer(1024)
+        U.GetWindowTextW(hwnd,title,len(title))
+        if file.name.casefold() not in title.value.casefold() and (file.stem.casefold()+" - ") not in title.value.casefold():return True
+        real=window_executable_path(hwnd)
+        if real and os.path.normcase(os.path.normpath(real))==expected:hits.append((hwnd,title.value))
+        return True
+    U.EnumWindows(check,0)
+    return hits[0] if len(hits)==1 else None
+
 def is_browser(hwnd):
     return window_executable(hwnd) in BROWSERS
 

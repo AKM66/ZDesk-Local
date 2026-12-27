@@ -417,15 +417,22 @@ def resolve_action(result, targets, box, vision=False):
         raise ValueError("模型没有返回 JSON 对象")
     action=dict(result)
     kind=action.get("action")
-    if kind in ("click","scroll"):
+    if kind in ("click","scroll","move","double_click","right_click","drag"):
         found=next((t for t in targets if t["id"]==action.get("target")),None)
         if found:
-            if found["source"]=="uia" and found["role"] not in INTERACTIVE and kind=="click":
+            if found["source"]=="uia" and found["role"] not in INTERACTIVE and kind in ("click","double_click","right_click","drag"):
                 raise ValueError("目标不是可点击控件")
             r=found["rect"]
             action["x"],action["y"]=(r[0]+r[2])//2,(r[1]+r[3])//2
             action["evidence"] = found
+            if kind=="drag":
+                dest=next((t for t in targets if t["id"]==action.get("destination")),None)
+                if not dest:raise ValueError("拖拽必须选择真实的起点和终点目标")
+                r2=dest["rect"]
+                action["to_x"],action["to_y"]=(r2[0]+r2[2])//2,(r2[1]+r2[3])//2
+                action["destination_evidence"]=dest
         elif vision:
+            if kind=="drag":raise ValueError("没有可靠拖拽起点及终点，不执行")
             x,y=action.get("x"),action.get("y")
             if type(x) is not int or type(y) is not int or not (0<=x<=1000 and 0<=y<=1000):
                 raise ValueError("视觉模型未返回明确的 0～1000 整数坐标，拒绝猜测")
@@ -439,7 +446,7 @@ def resolve_action(result, targets, box, vision=False):
         if not isinstance(action.get("text"),str):raise ValueError("输入文字格式错误")
         if not focused_edit(targets):
             action["manual_only"]=True
-    elif kind=="key":
+    elif kind in ("key","key_tap","key_hold"):
         if not isinstance(action.get("keys"),list):raise ValueError("按键格式错误")
         if vision:action["manual_only"]=True
     elif kind not in ("done","error","vision"):
@@ -448,7 +455,7 @@ def resolve_action(result, targets, box, vision=False):
 
 def screen_still_matches(old, new, action):
     if old.size!=new.size:return False
-    if action.get("action") not in ("click","scroll"):return True
+    if action.get("action") not in ("click","scroll","move","double_click","right_click","drag"):return True
     x,y=action["x"],action["y"]
     r=action.get("evidence",{}).get("rect")
     if r:
@@ -457,4 +464,13 @@ def screen_still_matches(old, new, action):
         box=(max(0,x-30),max(0,y-30),min(old.width,x+30),min(old.height,y+30))
     if box[2]<=box[0] or box[3]<=box[1]:return False
     diff=ImageChops.difference(old.crop(box).convert("RGB"),new.crop(box).convert("RGB"))
-    return sum(ImageStat.Stat(diff).mean)/3<=14
+    changed=sum(ImageStat.Stat(diff).mean)/3>14
+    if changed:return False
+    if action.get("action")=="drag":
+        dest=action.get("destination_evidence",{}).get("rect")
+        if not dest:return False
+        r=(max(0,dest[0]),max(0,dest[1]),min(old.width,dest[2]),min(old.height,dest[3]))
+        if r[2]<=r[0] or r[3]<=r[1]:return False
+        delta=ImageChops.difference(old.crop(r).convert("RGB"),new.crop(r).convert("RGB"))
+        return sum(ImageStat.Stat(delta).mean)/3<=14
+    return True
