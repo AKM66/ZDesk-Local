@@ -112,6 +112,7 @@ import agent_core
 import workflow_local
 import app_actions
 import adaptive_agent
+import visual_agent
 try:
     import context_local
 except ImportError:
@@ -288,6 +289,29 @@ def _ask_chat(chosen,history,on_delta,cancelled=lambda:False,image=None,targets=
                     raise RuntimeError("Ollama %d: %s"%(exc.code,exc.read().decode("utf-8","replace")[:500])) from exc
                 CPU_MODELS.add(chosen);payload["options"]["num_gpu"]=0
 
+def ask_visual_choice(goal,evidence,trace,failed,cancelled=lambda:False,image=None,proof=None):
+    """A short, schema-bound local model call; independent completion check."""
+    if cancelled():return {}
+    model=model_local.choose_model(image)
+    verifier=proof is not None
+    prompt=visual_agent.verify_prompt(goal,evidence,proof) if verifier else visual_agent.prompt(goal,evidence,trace,failed,vision=image is not None)
+    message={"role":"user","content":prompt}
+    if image is not None:message["images"]=[image]
+    payload={**model_local.options_for(model,{"temperature":0,"num_ctx":model_local.CONTEXT_SIZE,"num_predict":96 if verifier else 160}),
+        "stream":False,"format":visual_agent.schema(evidence,vision=image is not None,verifier=verifier),
+        "keep_alive":model_local.KEEP_ALIVE,"messages":[message]}
+    if model_local.cpu_required(model):payload["options"]["num_gpu"]=0
+    with MODEL_LOCK:
+        if cancelled():return {}
+        req=urllib.request.Request(URL,data=json.dumps(payload,ensure_ascii=False).encode("utf-8"),headers={"Content-Type":"application/json"})
+        started=time.perf_counter()
+        with urlopen(req,timeout=45) as response:
+            body=json.load(response)
+        latency_local.record("visual_verify" if verifier else "visual_agent",model,body,started)
+        data=json.loads(body["message"]["content"])
+        if not isinstance(data,dict):raise ValueError("本地视觉任务模型未返回结构化结果")
+        return data if not cancelled() else {}
+
 def ask_tool_plan(goal,cancelled=lambda:False):
     """Decompose into explicit local tool commands, then validate provenance."""
     chosen=model_local.choose_model()
@@ -460,6 +484,7 @@ def compact_history(a):
     return {key:a[key] for key in ("action","x","y","target","text","keys","amount") if key in a}
 
 def unified_route(goal):
+    if visual_agent.request(goal) is not None:return "action"
     if context_local is not None and getattr(context_local,"contains_reference",lambda x:False)(goal):return "action"
     if adaptive_agent.compile_scope(goal) is not None or workflow_local.compile_request(goal) is not None or app_actions.browser_request(goal) or app_actions.code_request(goal):
         return "action"
@@ -482,6 +507,7 @@ class App:
         self.persist_chat=False
         self.task_context=context_local.TaskContext() if context_local is not None else None
         self.last_task_summary=None
+        self.visual_goal=None;self.visual_session=None;self.visual_launch=None
         self.task_started=None
         self.task_perf=""
         self.replan_count=0
@@ -642,7 +668,7 @@ class App:
         if self.chat_busy:return
         self.chat_history.clear()
         try:
-            memory_local.clear();memory_local.clear_preferences()
+            memory_local.clear();memory_local.clear_preferences();visual_agent.clear()
             if getattr(self,"task_context",None) is not None:self.task_context.clear()
             self.last_task_summary=None
         except (OSError,RuntimeError) as exc:self.log('清除本地记忆失败：'+str(exc))
@@ -657,7 +683,7 @@ class App:
         text=tasks.command_text(goal)
         if re.fullmatch(r"(?:你|桌助)?(?:有哪些|有什么|支持哪些|能做哪些|会哪些|能调用哪些)(?:技能|工具|功能|操作)|查看技能(?:列表)?|技能列表",text):
             names=[s["description"] for s in adaptive_agent.registry().catalog()]
-            return "可扩展本地技能：\n"+"\n".join("• "+x for x in names)+"\n另有本地对话、屏幕识别、浏览器内操作、VS Code 路径打开和离线语音。只运行受支持且明确授权的技能。"
+            return "可扩展本地技能：\n"+"\n".join("• "+x for x in names)+"\n另有本地对话、通用视觉任务模式（输入自主操作：目标）、浏览器内操作、VS Code 路径打开和离线语音。只运行受支持且明确授权的技能。"
         if re.fullmatch(r"(?:现在|当前)(?:打开的)?(?:软件|应用|程序)(?:是)?什么(?:软件|应用|程序)?|(?:我)?现在(?:正在使用|打开了)什么(?:软件|应用|程序)|(?:现在|当前)(?:打开|运行)的是什么(?:软件|应用|程序)",text):
             hwnd=getattr(self,"last_hwnd",None)
             name=app_actions.window_executable(hwnd) if hwnd else ""
@@ -856,7 +882,9 @@ class App:
         self.voice_prepare()
         self.automatic=automatic
         self.resume_auto=False
-        self.steps=tasks.parse_steps(tasks.command_text(goal)) if automatic else None
+        self.visual_goal=visual_agent.request(goal) if automatic else None
+        self.visual_session=None;self.visual_launch=None
+        self.steps=tasks.parse_steps(tasks.command_text(goal)) if automatic and self.visual_goal is None else None
         self.step_index=0
         self.open_app=None
         self.expected_pid=None
@@ -876,6 +904,22 @@ class App:
         self.set_controls(True)
         self.preview.config(image="",text="识屏预览将在这里显示")
         self.fill_picker([])
+        if self.visual_goal is not None:
+            self.own_hwnd=USER.GetAncestor(self.root.winfo_id(),2)
+            if visual_agent.risky(self.visual_goal):
+                self.finish("自主模式不自动处理敏感或不可逆操作，请改为明确的单步请求。");return
+            self.visual_launch,self.visual_goal=visual_agent.split_launch(self.visual_goal)
+            if re.match(r"^(?:打开|启动).{1,80}?(?:然后|接着|[，,]|并)",self.visual_goal) and self.visual_launch is None:
+                self.finish("无法确认要启动的本地应用，请先打开目标，再发自主操作指令。");return
+            self.root.withdraw()
+            self.root.after(50,self.check_stop,self.generation)
+            if self.visual_launch:
+                self.log("正在启动明确指定的本地应用，等待确认窗口…")
+                threading.Thread(target=self.visual_launch_worker,args=(self.generation,self.visual_launch),daemon=True).start()
+            else:
+                self.log("通用视觉任务：只操作当前确认的窗口，F8 可停止")
+                self.root.after(300,self.take_if_current,self.generation)
+            return
         browser=app_actions.browser_request(goal) if automatic else None
         if browser:
             self.automatic=True
@@ -932,6 +976,30 @@ class App:
         self.own_hwnd=USER.GetAncestor(self.root.winfo_id(),2)
         self.root.withdraw()
         self.root.after(300,self.take_if_current,self.generation)
+    def visual_launch_worker(self,generation,launch):
+        try:
+            name,request=launch
+            result=launch_system(request,lambda:generation!=self.generation)
+            if not result:return
+            self.root.after(0,self.visual_launch_wait,generation,name,request,time.monotonic()+15)
+        except Exception as exc:
+            self.root.after(0,self.system_finished,generation,"启动目标应用失败："+str(exc))
+    def visual_launch_wait(self,generation,name,request,deadline):
+        if generation!=self.generation:return
+        hwnd=USER.GetForegroundWindow()
+        buf=ctypes.create_unicode_buffer(256)
+        if hwnd:USER.GetWindowTextW(hwnd,buf,256)
+        exe=app_actions.window_executable(hwnd)
+        label=tasks.normalize_app(name)
+        aliases=tasks.APP_ALIASES.get(label,(label,))
+        matched=(tasks.title_matches(request["app"],buf.value) if request["kind"]=="open_builtin" else
+            any(len(x)>=2 and (x in tasks.normalize_app(buf.value) or x==tasks.normalize_app(Path(exe).stem)) for x in aliases))
+        if hwnd and matched and exe and hwnd!=self.own_hwnd and window_pid(hwnd)!=os.getpid():
+            self.last_hwnd=hwnd;self.expected_pid=window_pid(hwnd);self.expected_window=window_owner(hwnd)
+            self._record_context("app_launched",name)
+            self.take_if_current(generation);return
+        if time.monotonic()<deadline:self.root.after(300,self.visual_launch_wait,generation,name,request,deadline)
+        else:self.finish("应用启动请求已发出，但无法确认目标窗口；请切换到该应用再发自主操作指令。")
     def browser_execute(self,generation,request):
         if generation!=self.generation:return
         try:
@@ -1067,6 +1135,7 @@ class App:
         self.generation+=1
         self.automatic=self.resume_auto=False
         self.observation=None
+        self.visual_goal=None;self.visual_session=None;self.visual_launch=None
         self.action=None
         self.root.deiconify()
         self.set_controls(False)
@@ -1152,6 +1221,10 @@ class App:
                 raise RuntimeError("同一应用的另一个独立窗口已获得焦点，停止以避免误操作")
             self.expected_pid=pid
             self.expected_window=owner
+            if getattr(self,"visual_goal",None) is not None and self.visual_session is None:
+                exe=app_actions.window_executable(self.target)
+                if not exe:raise RuntimeError("无法确认目标应用身份")
+                self.visual_session=visual_agent.Session(self.visual_goal,exe)
             titlebuf=ctypes.create_unicode_buffer(256)
             USER.GetWindowTextW(self.target,titlebuf,256)
             self.target_title=titlebuf.value or "未命名窗口"
@@ -1177,6 +1250,8 @@ class App:
         history=() if step else tuple(self.history)
         threading.Thread(target=self.worker,args=(self.generation,goal,self.target,self.frame,self.box,history,cap,step),daemon=True).start()
     def worker(self,generation,task,hwnd,frame,box,history,cap,step=None):
+        if getattr(self,"visual_session",None) is not None:
+            self.visual_worker(generation,self.visual_session,hwnd,frame,box,history,cap);return
         t=time.perf_counter()
         targets=[];errors=[]
         timings={"截图":cap}
@@ -1240,6 +1315,65 @@ class App:
         timings["总计"]=time.perf_counter()-t+cap
         try:self.root.after(0,self.show,generation,result,targets,errors,timings)
         except Exception:pass
+    def visual_worker(self,generation,session,hwnd,frame,box,history,cap):
+        start=time.perf_counter();timings={"截图":cap};targets=[];errors=[]
+        cancelled=lambda:generation!=self.generation
+        try:
+            session.check_budget()
+            self.root.after(0,self.progress,generation,"自主任务 · 第 %d 步：重新观察目标窗口"%(session.dispatched+1))
+            # Combined UIA and OCR in one probe; no repeated full scan.
+            targets,errors,sec=screen.inspect_frame(hwnd,frame,box)
+            timings["UIA/OCR"]=sec
+            if cancelled():return
+            state=session.state(targets,history[-1].get("observed","") if history else "")
+            evidence=visual_agent.visible(targets,session.goal)
+            result=visual_agent.lookup(session.hints,state,targets,session.failed)
+            source="已验证技能 + 当前识屏"
+            if not result:
+                failed=[label for st,label in session.failed if st==state]
+                source="本地目标规划 + UIA/OCR"
+                t=time.perf_counter()
+                result=ask_visual_choice(session.goal,evidence,session.trace,failed,cancelled)
+                timings["文字规划"]=time.perf_counter()-t
+                if cancelled():return
+                if result.get("action") in ("vision","error"):
+                    # Crop OCR only when previous evidence insufficient.
+                    targets,errs,sec=screen.augment_regions(frame,box,targets)
+                    errors+=errs;timings["局部OCR"]=sec
+                    enc,regions=visual_agent.mark_regions(frame,box,targets)
+                    evidence=visual_agent.visible(targets,session.goal)+[{"id":x["id"],"label":"Unlabelled visual region "+x["id"],"role":"visual_candidate","source":"region"} for x in regions]
+                    targets+=regions
+                    t=time.perf_counter()
+                    result=ask_visual_choice(session.goal,evidence,session.trace,failed,cancelled,image=enc)
+                    timings["视觉规划"]=time.perf_counter()-t
+                    source="本地视觉模型 + 当前识屏"
+            if cancelled():return
+            kind=result.get("action")
+            if kind=="done":
+                proof=next((x for x in evidence if x["id"]==result.get("target") and x["label"]),None)
+                verified=False
+                if proof and visual_agent.completion_proof(proof):
+                    t=time.perf_counter()
+                    check=ask_visual_choice(session.goal,evidence,(),(),cancelled,proof=proof["id"])
+                    timings["独立完成核验"]=time.perf_counter()-t
+                    verified=check.get("verified") is True and check.get("proof")==proof["id"]
+                if cancelled():return
+                if verified:
+                    result={"action":"done","reason":"当前画面回读证据："+proof["label"],"_verified":True}
+                else:result={"action":"error","reason":"模型认为已完成，但当前界面没有通过独立核验的明确完成证据。"}
+            elif kind in ("error","vision"):
+                result={"action":"error","reason":"无法可靠找到下一步："+str(result.get("reason",""))[:140]}
+            else:
+                learned=bool(result.get("_learned"))
+                result=visual_agent.action_policy(result,targets,box,session.goal,vision=source.startswith("本地视觉模型"))
+                if learned:result["_learned"]=True
+                label=visual_agent.canonical(result.get("evidence",{}).get("text",result.get("action","")))
+                if (state,label) in session.failed:
+                    result={"action":"error","reason":"相同界面上的同一操作没有产生进展，拒绝重复执行。"}
+            result["_source"]=source
+        except Exception as exc:result={"action":"error","reason":str(exc),"_source":"自主视觉任务"}
+        timings["总计"]=time.perf_counter()-start+cap
+        if not cancelled():self.root.after(0,self.show,generation,result,targets,errors,timings)
     def show(self,generation,result,targets,errors,timings):
         if generation!=self.generation:return
         self.targets,self.errors=targets,errors
@@ -1250,6 +1384,8 @@ class App:
         if result.get("_timing"): detail+="；模型耗时："+str(result["_timing"])
         if errors:detail+="\n识屏提示："+str(errors[0])[:220]
         self.detail=detail
+        if self.automatic and getattr(self,"visual_session",None) is not None and result.get("action")=="error":
+            self.finish("自主任务未证实完成，已安全停止："+str(result.get("reason",""))+"\n"+detail);return
         if self.automatic and not result.get("manual_only") and result.get("action")!="error":
             self.auto_step(result); return
         if self.automatic:
@@ -1297,6 +1433,16 @@ class App:
             self.ui.hide_hud()
             if hud_was_visible:time.sleep(0.04)
             kind=result["action"]
+            if kind=="done" and getattr(self,"visual_session",None) is not None:
+                if not result.get("_verified"):self.finish("任务暂未证实完成。");return
+                session=self.visual_session
+                learned=False
+                try:
+                    if not getattr(session,"manual_used",False):learned=session.done()
+                except OSError:pass
+                self.finish("自主任务已通过当前画面核验："+result["reason"]+
+                    "\n执行 %d 步；复用 %d 步；"%(session.dispatched,session.cached)+("已保存可复用的低风险技能。" if learned else "未保存技能。"))
+                return
             if kind in ("error","done"):
                 prefix="模型请求失败：" if kind=="error" else ("模型判断任务已结束，请核对结果：" if self.history else "未执行任何操作；模型判断无需进一步操作：")
                 self.finish(prefix+str(result.get("reason",""))+"\n"+self.detail)
@@ -1306,11 +1452,15 @@ class App:
             if kind=="type" and self.history and compact_history(self.history[-1])==action:
                 raise RuntimeError("重复输入相同文本，已拦截")
             if [compact_history(x) for x in self.history[-2:]]==[action,action]:raise RuntimeError("连续重复操作，已拦截")
+            if getattr(self,"visual_session",None) is not None:self.visual_session.check_budget()
             self.verify(result)
             if USER.GetForegroundWindow()!=self.target:raise RuntimeError("执行前目标焦点已改变")
             if USER.GetAsyncKeyState(0x77)&0x8000:self.finish("已通过 F8 停止。");return
             self.observation=(self.target,self.frame.crop(self.box))
             self.perform_current(result)
+            if getattr(self,"visual_session",None) is not None:
+                if result.get("manual_only"):self.visual_session.manual_used=True
+                self.visual_session.record(result)
             self.history.append(action)
             if kind=="type":self.require_blank_edit=False
             self.replan_count=0
@@ -1331,6 +1481,7 @@ class App:
             self.log("任务已改变，请重新识屏。");return
         self.voice_prepare()
         action=self.action;self.action=None
+        if getattr(self,"visual_session",None) is not None:self.visual_session.manual_used=True
         self.last_hwnd=self.target
         self.run.config(state="disabled")
         self.set_controls(True)
