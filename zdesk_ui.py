@@ -7,14 +7,14 @@ import tkinter as tk
 from tkinter import ttk
 from PIL import Image, ImageDraw, ImageTk
 
-BG="#111a26"
-FIELD="#1b2837"
-PANEL="#162232"
+BG="#19222f"
+FIELD="#273442"
+PANEL="#202c3b"
 TEXT="#eff5fc"
 MUTED="#9caec2"
 ACCENT="#8ad5ff"
 ACCENT_TEXT="#102536"
-BORDER="#405c78"
+BORDER="#647b90"
 DANGER="#f5a2a8"
 KEY="#010203"
 USER=ctypes.windll.user32
@@ -47,6 +47,9 @@ class Overlay:
     def __init__(self,app,root):
         self.app,self.root=app,root
         self.mode="compact"
+        self.voice_state="off"
+        self.tip_window=None
+        self.tip_timer=None
         self.busy=False
         self.shortcut=False
         self.drag=None
@@ -55,14 +58,16 @@ class Overlay:
         self.hud=None
         self.hud_ok=False
         self.scale=max(1,min(1.45,float(root.tk.call("tk","scaling"))/1.3333))
-        self.width=min(self.px(535),root.winfo_screenwidth()-30)
-        self.compact_height=self.px(192)
+        self.width=min(self.px(510),root.winfo_screenwidth()-30)
+        self.compact_height=self.px(185)
         self.height=self.compact_height
         root.title("ZDesk | 本地桌面助手")
         root.overrideredirect(True)
         root.configure(bg=KEY)
         root.attributes("-topmost",True)
-        try:root.attributes("-transparentcolor",KEY)
+        try:
+            root.attributes("-transparentcolor",KEY)
+            root.attributes("-alpha",0.96)
         except tk.TclError:root.configure(bg=BG)
         x=(root.winfo_screenwidth()-self.width)//2
         root.geometry(f"{self.width}x{self.height}+{x}+{self.px(34)}")
@@ -89,14 +94,93 @@ class Overlay:
     def label(self,parent,text="",fg=MUTED,**kwargs):
         color=kwargs.pop("bg",BG)
         return tk.Label(parent,text=text,font=self.font(),fg=fg,bg=color,bd=0,**kwargs)
-    def button(self,parent,text,command,primary=False,danger=False):
-        bg=ACCENT if primary else BG
-        fg=ACCENT_TEXT if primary else DANGER if danger else TEXT
-        b=tk.Button(parent,text=text,command=command,font=self.font(10,"bold" if primary else "normal"),
-                    bg=bg,fg=fg,activebackground="#b4e3ff" if primary else FIELD,
-                    activeforeground=fg,disabledforeground="#718298",relief="flat",bd=0,
-                    highlightthickness=0,padx=self.px(10),pady=self.px(5),cursor="hand2")
+    def icon_image(self,kind,active=False,danger=False,primary=False):
+        # Draw reusable, high-DPI glyphs, not emoji/font-dependent symbols.
+        size=self.px(32);scale=3
+        im=Image.new("RGBA",(size*scale,size*scale),(0,0,0,0));d=ImageDraw.Draw(im)
+        u=size*scale/32
+        def pt(x,y):return (round(x*u),round(y*u))
+        def line(points,color=None,width=2):
+            d.line([pt(x,y) for x,y in points],fill=color or fg,width=max(1,round(width*u)),joint="curve")
+        def rect(box,color=None,radius=3,width=2,fill=None):
+            d.rounded_rectangle((*pt(box[0],box[1]),*pt(box[2],box[3])),radius=round(radius*u),outline=color or fg,width=max(1,round(width*u)),fill=fill)
+        def ellipse(box,color=None,width=2,fill=None):
+            d.ellipse((*pt(box[0],box[1]),*pt(box[2],box[3])),outline=color or fg,width=max(1,round(width*u)),fill=fill)
+        fg="#d9eaff" if not danger else "#ffb0b5"
+        if primary or active:
+            fill="#9adfff" if primary else "#3c6980"
+            d.ellipse((*pt(1,1),*pt(31,31)),fill=fill,outline="#c7edff",width=max(1,round(.6*u)))
+            fg="#103146" if primary else "#ecfbff"
+        if kind=="send":
+            line([(16,23),(16,9)]);line([(10,15),(16,9),(22,15)])
+        elif kind=="mic":
+            rect((12,6,20,19),radius=4);line([(8,15),(8,17),(10,22),(16,24),(22,22),(24,17),(24,15)]);line([(16,24),(16,28)]);line([(12,28),(20,28)])
+        elif kind=="eye":
+            line([(5,16),(9,10),(16,8),(23,10),(27,16),(23,22),(16,24),(9,22),(5,16)]);ellipse((12,12,20,20),fill=fg)
+        elif kind=="history":
+            rect((6,7,26,23),radius=4);line([(10,23),(10,28),(15,23)]);line([(10,13),(22,13)]);line([(10,18),(19,18)])
+        elif kind=="details":
+            for y,x in ((9,12),(16,21),(23,14)):
+                line([(6,y),(26,y)],width=1.6);ellipse((x-2,y-2,x+2,y+2),fill=fg)
+        elif kind=="hide":line([(9,17),(23,17)])
+        elif kind=="close":line([(10,10),(22,22)]);line([(22,10),(10,22)])
+        elif kind=="stop":rect((10,10,22,22),radius=2,fill=fg)
+        elif kind=="trash":
+            line([(8,10),(24,10)]);line([(13,7),(19,7)]);rect((10,12,22,26),radius=2)
+            line([(14,15),(14,22)],width=1.5);line([(18,15),(18,22)],width=1.5)
+        elif kind=="preview":
+            for points in ([(7,13),(7,7),(13,7)],[(19,7),(25,7),(25,13)],[(25,19),(25,25),(19,25)],[(13,25),(7,25),(7,19)]):line(points)
+            ellipse((13,13,19,19),width=1.5)
+        elif kind=="force":
+            line([(17,5),(8,18),(15,18),(13,27),(24,12),(17,12),(17,5)])
+        elif kind=="confirm":line([(8,16),(14,22),(25,10)],width=2.6)
+        else:ellipse((9,9,23,23))
+        return ImageTk.PhotoImage(im.resize((size,size),Image.Resampling.LANCZOS))
+    def hide_tip(self,event=None):
+        if self.tip_timer is not None:
+            try:self.root.after_cancel(self.tip_timer)
+            except tk.TclError:pass
+            self.tip_timer=None
+        if self.tip_window is not None:
+            try:self.tip_window.destroy()
+            except tk.TclError:pass
+            self.tip_window=None
+    def schedule_tip(self,b):
+        self.hide_tip()
+        self.tip_timer=self.root.after(350,lambda:self.show_tip(b))
+    def show_tip(self,b):
+        self.tip_timer=None
+        if not b.winfo_ismapped():return
+        tip=tk.Toplevel(self.root);tip.overrideredirect(True);tip.attributes("-topmost",True)
+        tip.configure(bg="#30516b")
+        label=tk.Label(tip,text=b._hint,font=self.font(9),fg="#f3f8ff",bg="#263a4d",padx=9,pady=5)
+        label.pack(padx=1,pady=1);tip.update_idletasks()
+        x=b.winfo_rootx()+(b.winfo_width()-tip.winfo_reqwidth())//2
+        y=b.winfo_rooty()-tip.winfo_reqheight()-5
+        if y<0:y=b.winfo_rooty()+b.winfo_height()+5
+        x=max(0,min(self.root.winfo_screenwidth()-tip.winfo_reqwidth(),x))
+        tip.geometry(f"+{x}+{y}")
+        self.tip_window=tip
+    def button(self,parent,text,command,primary=False,danger=False,icon=None):
+        icons={"×":"close","—":"hide","详情":"details","对话":"history","↑  发送":"send",
+               "◉ 看屏":"eye","■ 停止":"stop","清空":"trash","识屏预览":"preview",
+               "强制执行":"force","确认执行当前步骤":"confirm","预览":"preview"}
+        icon=icon or icons.get(text,"preview")
+        image=self.icon_image(icon,primary=primary,danger=danger)
+        b=tk.Button(parent,text=text,image=image,compound="none",command=command,bg=BG,
+                    activebackground=FIELD,relief="flat",bd=0,highlightthickness=0,padx=self.px(2),pady=self.px(1),
+                    cursor="hand2",takefocus=True)
+        b._icon,b._hint,b._image,b._primary,b._danger=icon,text,image,primary,danger
+        b.bind("<Enter>",lambda e:self.schedule_tip(b))
+        b.bind("<Leave>",self.hide_tip)
+        b.bind("<ButtonPress-1>",self.hide_tip,add="+")
+        b.bind("<FocusIn>",lambda e:self.schedule_tip(b))
+        b.bind("<FocusOut>",self.hide_tip)
         return b
+    def icon_state(self,b,active=False,hint=None):
+        b._image=self.icon_image(b._icon,active=active,danger=b._danger,primary=b._primary)
+        b.config(image=b._image)
+        if hint is not None:b._hint=hint
     def make_header(self):
         r=tk.Frame(self.body,bg=BG);r.pack(fill="x",pady=(0,self.px(9)))
         mark=tk.Canvas(r,width=self.px(29),height=self.px(29),bg=BG,highlightthickness=0)
@@ -106,30 +190,48 @@ class Overlay:
         name=tk.Label(r,text="ZDesk",font=self.font(12,"bold"),bg=BG,fg=TEXT)
         name.pack(side="left")
         tk.Label(r,text="● 本地",font=self.font(9),fg="#9dd6c4",bg=BG).pack(side="left",padx=self.px(9))
-        self.close_btn=self.button(r,"×",self.close);self.close_btn.pack(side="right")
-        self.hide_btn=self.button(r,"—",self.hide);self.hide_btn.pack(side="right")
-        self.more_btn=self.button(r,"详情",lambda:self.toggle("details"));self.more_btn.pack(side="right")
-        self.history_btn=self.button(r,"对话",lambda:self.toggle("history"));self.history_btn.pack(side="right")
+        self.close_btn=self.button(r,"×",self.close);self.close_btn._hint="退出 ZDesk";self.close_btn.pack(side="right")
+        self.hide_btn=self.button(r,"—",self.hide);self.hide_btn._hint="隐藏浮窗";self.hide_btn.pack(side="right")
+        self.more_btn=self.button(r,"详情",lambda:self.toggle("details"));self.more_btn._hint="识屏与操作详情";self.more_btn.pack(side="right")
+        self.history_btn=self.button(r,"对话",lambda:self.toggle("history"));self.history_btn._hint="对话记录";self.history_btn.pack(side="right")
         for item in (r,mark,name):
             item.bind("<ButtonPress-1>",self.drag_start);item.bind("<B1-Motion>",self.drag_move)
     def make_composer(self):
         a=self.app
-        field=tk.Frame(self.body,bg=FIELD,highlightbackground=BORDER,highlightcolor=ACCENT,highlightthickness=1,bd=0)
+        field=tk.Canvas(self.body,bg=BG,height=self.px(49),highlightthickness=0,bd=0)
         field.pack(fill="x")
-        inner=tk.Frame(field,bg=FIELD);inner.pack(fill="x",padx=self.px(10),pady=self.px(8))
+        inner=tk.Frame(field,bg=FIELD,bd=0)
+        def draw_field(event=None):
+            w,h=max(2,field.winfo_width()),max(2,field.winfo_height())
+            if w<20 or h<20:return
+            im=Image.new("RGB",(w,h),BG);d=ImageDraw.Draw(im)
+            d.rounded_rectangle((1,1,w-2,h-2),radius=h//2-1,fill=FIELD,outline="#5b8299",width=1)
+            d.rounded_rectangle((3,3,w-4,h-4),radius=h//2-3,outline="#3b5368",width=1)
+            field._photo=ImageTk.PhotoImage(im)
+            field.delete("glass")
+            field.create_image(0,0,image=field._photo,anchor="nw",tags=("glass",))
+            field.tag_lower("glass")
+            inset=self.px(12);vy=self.px(6)
+            if hasattr(field,"_inner"):
+                field.itemconfigure(field._inner,width=w-2*inset,height=h-2*vy)
+            else:field._inner=field.create_window(inset,vy,anchor="nw",window=inner,width=w-2*inset,height=h-2*vy)
+        field.bind("<Configure>",draw_field)
         a.goal=tk.Text(inner,height=1,wrap="word",font=self.font(11),fg=TEXT,bg=FIELD,
                        insertbackground=ACCENT,selectbackground="#37617e",selectforeground=TEXT,
                        relief="flat",bd=0,highlightthickness=0,padx=0,pady=0,undo=True)
         a.goal.bind("<Return>",a.enter_chat)
         a.goal.bind("<Shift-Return>",lambda e:None)
         a.chat_send=self.button(inner,"↑  发送",a.start_chat,primary=True)
-        pill=Image.new("RGBA",(self.px(70),self.px(32)),(0,0,0,0))
-        ImageDraw.Draw(pill).rounded_rectangle((0,0,pill.width-1,pill.height-1),radius=self.px(15),fill=ACCENT)
-        self.send_image=ImageTk.PhotoImage(pill)
-        a.chat_send.config(image=self.send_image,compound="center",background=FIELD,activebackground=FIELD,padx=0,pady=0)
-        a.chat_send.pack(side="right",padx=(self.px(7),0))
+        a.chat_send._hint="发送 / 执行（Enter）"
+        a.chat_send.config(bg=FIELD,activebackground=FIELD)
+        a.chat_send.pack(side="right",padx=(self.px(5),0))
+        a.voice_button=self.button(inner,"语音模式",a.toggle_voice,icon="mic")
+        a.voice_button._hint="开启语音对话"
+        a.voice_button.config(bg=FIELD,activebackground="#35495b")
+        a.voice_button.pack(side="right",padx=self.px(2))
         a.chat_screen=self.button(inner,"◉ 看屏",lambda:a.start_chat(True))
-        a.chat_screen.config(bg=FIELD,activebackground="#283c50",padx=self.px(5))
+        a.chat_screen._hint="看屏问答"
+        a.chat_screen.config(bg=FIELD,activebackground="#35495b")
         a.chat_screen.pack(side="right")
         a.goal.pack(side="left",fill="both",expand=True)
         self.placeholder=tk.Label(a.goal,text="告诉 ZDesk，你想做什么？",fg="#8396ab",bg=FIELD,font=self.font(11))
@@ -148,13 +250,13 @@ class Overlay:
         self.state_text=tk.StringVar(value="● 就绪 · 本地运行")
         self.status=self.label(line,fg="#9dd6c4",anchor="w",textvariable=self.state_text)
         self.status.pack(side="left",fill="x",expand=True)
-        self.hint=self.label(line,"Enter 发送  ·  Shift+Enter 换行",fg="#8699ad")
+        self.hint=self.label(line,"Enter ↵",fg="#8699ad")
         self.hint.pack(side="right")
         self.app.stop=self.button(line,"■ 停止",lambda:self.app.finish("已停止。"),danger=True)
         self.app.stop.config(state="disabled")
         self.reply_text=tk.StringVar(value="今天想让我帮你做什么？")
         self.reply_label=tk.Label(frame,textvariable=self.reply_text,bg=BG,fg=TEXT,font=self.font(10),
-                                  anchor="w",justify="left",wraplength=self.width-self.px(44))
+                                  anchor="w",justify="left",wraplength=self.width-self.px(46))
         self.reply_label.pack(fill="x",pady=(self.px(4),0))
         self.reply_label.configure(cursor="hand2")
         self.reply_label.bind("<Button-1>",lambda e:self.toggle("history"))
@@ -184,7 +286,7 @@ class Overlay:
         a.go=self.button(row,"识屏预览",a.start);a.go.pack(side="right")
         a.auto=self.button(row,"强制执行",lambda:a.start(True));a.auto.pack(side="right")
         a.run=self.button(self.details,"确认执行当前步骤",a.approve,primary=True);a.run.config(state="disabled")
-        a.run.pack(fill="x",pady=self.px(5))
+        a.run.pack(anchor="e",pady=self.px(3))
         pick=tk.Frame(self.details,bg=BG);pick.pack(fill="x")
         a.picker=ttk.Combobox(pick,state="disabled",width=35,font=self.font(9));a.picker.pack(side="left",fill="x",expand=True)
         a.pickbtn=self.button(pick,"预览",a.preview_target);a.pickbtn.config(state="disabled");a.pickbtn.pack(side="right")
@@ -199,13 +301,22 @@ class Overlay:
         if (w,h)==getattr(self,"draw_size",None):return
         self.draw_size=(w,h)
         im=Image.new("RGB",(w,h),KEY);d=ImageDraw.Draw(im)
-        d.rounded_rectangle((1,1,w-2,h-2),radius=self.px(19),fill=BG,outline=BORDER,width=max(1,self.px(1)))
-        d.rounded_rectangle((2,2,w-3,h-3),radius=self.px(18),outline="#233749",width=1)
+        radius=min(h//2-2,self.px(32 if self.mode=="compact" else 25))
+        d.rounded_rectangle((1,1,w-2,h-2),radius=radius,fill="#425c74",outline="#92bed1",width=1)
+        d.rounded_rectangle((3,3,w-4,h-4),radius=max(1,radius-2),fill=BG,outline="#4b6379",width=1)
+        d.rounded_rectangle((5,5,w-6,h-6),radius=max(1,radius-4),outline="#283847",width=1)
+        x0=radius+3;x1=w-radius-3
+        if x1>x0:
+            for x in range(x0,x1):
+                t=(x-x0)/max(1,x1-x0);shine=max(0,1-abs(t-.28)*3)
+                rgb=(round(75+100*shine),round(103+100*shine),round(128+95*shine))
+                d.point((x,2),fill=rgb)
+                d.point((x,h-3),fill=(45,62,80))
         self.card=ImageTk.PhotoImage(im)
         self.canvas.delete("card")
         self.canvas.create_image(0,0,image=self.card,anchor="nw",tags="card")
         self.canvas.tag_lower("card")
-        inset=self.px(16)
+        inset=self.px(15)
         if hasattr(self,"body_id"):
             self.canvas.itemconfigure(self.body_id,width=w-2*inset,height=h-2*inset)
             self.canvas.coords(self.body_id,inset,inset)
@@ -221,8 +332,8 @@ class Overlay:
             self.details.pack(fill="both",expand=True);height=self.px(735)
         else:height=self.compact_height
         height=min(height,self.root.winfo_screenheight()-self.px(80))
-        self.history_btn.configure(text="对话 ∧" if mode=="history" else "对话")
-        self.more_btn.configure(text="详情 ∧" if mode=="details" else "详情")
+        self.icon_state(self.history_btn,mode=="history")
+        self.icon_state(self.more_btn,mode=="details")
         x=max(0,self.root.winfo_x());y=max(0,min(self.root.winfo_y(),self.root.winfo_screenheight()-height))
         self.root.geometry(f"{self.width}x{height}+{x}+{y}")
     def drag_start(self,event):
@@ -238,6 +349,7 @@ class Overlay:
         elif tag=="assistant":
             trimmed=text.strip()
             if trimmed in ("桌助：",""):return
+            if trimmed.startswith("桌助（任务结果）："):self.reply=""
             self.reply+=text
             value=self.reply.replace("桌助（任务结果）：","").replace("桌助：","").strip()
             self.reply_text.set(value[:65]+("…  对话 ↗" if len(value)>65 else ""))
@@ -252,15 +364,32 @@ class Overlay:
         else:short="◇ "+first[:22]
         self.state_text.set(short)
         if self.hud_visible:self.hud_text.set(first[:52])
+    def set_voice_state(self,state):
+        self.voice_state=state
+        active=state!="off"
+        self.icon_state(self.app.voice_button,active,"停止语音对话" if active else "开启语音对话")
+        labels={"listening":"● 正在监听 · 本地麦克风","thinking":"● 正在思考 / 执行","speaking":"● 本地语音播报","review":"◇ 请检查识别文字并发送"}
+        if active:self.state_text.set(labels.get(state,"● 语音模式"))
+        if state=="off" and not self.busy:self.state_text.set("◇ 就绪 · 本地")
+        self.app.stop.config(state="normal" if active or self.busy else "disabled")
+        if active or self.busy:
+            self.hint.pack_forget()
+            self.app.stop.pack(side="right",padx=(0,self.px(4)))
+        else:
+            self.app.stop.pack_forget();self.hint.pack(side="right")
     def set_busy(self,busy):
+        self.hide_tip()
         self.busy=busy
         if busy:
             self.hint.pack_forget()
             self.app.stop.pack(side="right",padx=(0,self.px(5)))
             self.state_text.set("● 正在处理")
         else:
-            self.app.stop.pack_forget()
-            self.hint.pack(side="right")
+            if self.voice_state!="off":
+                self.app.stop.config(state="normal")
+                self.app.stop.pack(side="right",padx=(0,self.px(4)))
+            else:
+                self.app.stop.pack_forget();self.hint.pack(side="right")
             self.hide_hud()
     def poll_hotkey(self):
         try:
@@ -268,10 +397,10 @@ class Overlay:
                 kind,val=self.hotkey.events.get_nowait()
                 if kind=="registered":
                     self.shortcut=val
-                    self.hint.config(text="Enter 发送  ·  Ctrl+Shift+Space 唤出" if val else "Enter 发送  ·  Shift+Enter 换行")
-                    if not val:self.hide_btn.config(text="收起")
+                    self.hint.config(text="Ctrl+Shift+Space" if val else "Enter 发送")
+                    if not val:self.hide_btn._hint="收起面板"
                 elif kind=="toggle":
-                    if self.busy:self.app.finish("已通过快捷键停止。")
+                    if self.busy or self.voice_state!="off":self.app.finish("已通过快捷键停止。")
                     elif self.root.state()=="withdrawn":self.reveal()
                     else:self.hide()
         except queue.Empty:pass
@@ -283,16 +412,18 @@ class Overlay:
         if hwnd:USER.SetForegroundWindow(hwnd)
         self.app.goal.focus_force()
     def hide(self):
-        if self.busy:self.app.finish("已停止。");return
+        if self.busy or self.voice_state!="off":self.app.finish("已停止。");return
         if self.shortcut:self.root.withdraw()
         else:self.set_mode("compact")
     def escape(self,event=None):
-        if self.busy:self.app.finish("已通过 Esc 停止。")
+        if self.busy or self.voice_state!="off":self.app.finish("已通过 Esc 停止。")
         elif self.mode!="compact":self.set_mode("compact")
         else:self.hide()
         return "break"
     def close(self):
         self.app.generation+=1
+        self.app.stop_voice(quiet=True)
+        self.hide_tip()
         self.hotkey.close()
         self.hide_hud()
         self.root.destroy()
@@ -322,6 +453,7 @@ class Overlay:
         except Exception:pass
         return self.hud_ok
     def show_hud(self):
+        self.hide_tip()
         # Never show an activating overlay: preserve foreground safety checks.
         if not self.prepare_hud():return
         before=USER.GetForegroundWindow()

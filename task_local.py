@@ -40,8 +40,11 @@ def normalize_app(value):
 def command_text(goal):
     value=goal.strip()
     # Common conversational prefixes are not part of the command target.
-    value=re.sub(r"^(?:麻烦你|麻烦|请你|请|你帮我|帮我|给我|我想让你|我想|能不能帮我|能不能|可以帮我|可以)\s*","",value,count=1)
-    return value.strip(" 。！!？?")
+    value=re.sub(r"^(?:麻烦你|麻烦|请你|请|你帮我|帮我|给我|我想让你|我想|能不能帮我|能不能|可以帮我|你能帮我|你可以帮我|可以)\s*","",value,count=1)
+    value=value.strip(" 。！!？?")
+    m=re.fullmatch(r"把(.{1,80}?)打开",value)
+    if m:value="打开"+m.group(1)
+    return value
 
 def safe_web_url(value):
     value=value.strip()
@@ -61,9 +64,13 @@ def safe_web_url(value):
     except ValueError:return None
     return value
 
+def read_only_question(value):
+    return bool(re.search(r"^(?:不要|别|不许|禁止|只回答|仅回答|请解释|解释|介绍|你知道|你能告诉我|怎样|怎么|如何|为什么|什么|是否)|(?:只回答|不要打开|别打开|不要执行|不要操作|不执行|怎么操作|怎么打开|是什么意思|是什么原理|有什么作用|吗|么)$",value))
+
 def direct_request(goal):
     """Resolve single, explicit system requests without involving the LLM."""
     value=command_text(goal)
+    if read_only_question(value):return None
     # Avoid treating explanatory questions as requests to operate.
     if re.match(r"^(?:怎样|怎么|如何|为什么|什么|是否|你知道|你能告诉我)",value) or re.search(r"(?:怎么操作|怎么打开|是什么意思|是什么原理|有什么作用)$",value):return None
     # Search is a user-requested browser visit, not a remote model call.
@@ -79,7 +86,7 @@ def direct_request(goal):
     if re.search(r"[；;，,]|然后|接着|之后|并(?:输入|点击|搜索|打开|运行)|再(?:输入|点击|打开)",target):return None
     if verb=="运行":return None
     if re.fullmatch(r"[A-Za-z]:[\\/].*",target):
-        return {"kind":"open_folder","path":target,"label":target}
+        return {"kind":"open_path","path":target,"label":target}
     if re.fullmatch(r"[A-Za-z]盘",target,re.I):
         path=target[0].upper()+":/"
         return {"kind":"open_folder","path":path,"label":target}
@@ -105,9 +112,14 @@ def direct_request(goal):
         return {"kind":"open_installed","name":target,"label":target}
     return None
 
+def safe_window_request(goal):
+    value=command_text(goal)
+    return {"最小化当前窗口":"minimize","最大化当前窗口":"maximize","还原当前窗口":"restore"}.get(value)
+
 def route_intent(goal):
     value=command_text(goal)
-    if not value:return "chat"
+    if not value or read_only_question(value):return "chat"
+    if safe_window_request(goal):return "action"
     if re.match(r"^(?:怎样|怎么|如何|为什么|什么|是否|你知道|你能告诉我|解释|介绍|请问)",value) or re.search(r"(?:怎么操作|怎么打开|是什么意思|是什么原理|有什么作用)$",value):return "chat"
     if re.search(r"^(?:看(?:看|一下)?|识别|分析|描述|读一下|告诉我).{0,15}(?:屏幕|当前界面|当前窗口|电脑界面)",value):return "screen"
     if direct_request(goal) is not None:return "action"
