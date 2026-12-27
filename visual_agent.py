@@ -4,6 +4,7 @@ from pathlib import Path
 from PIL import Image, ImageDraw
 import screen_local as screen
 import task_local as tasks
+import status_agent
 
 ROOT=Path(os.environ.get("LOCALAPPDATA",str(Path.home())))/"ZDesk"
 STORE=ROOT/"visual_skills.json"
@@ -17,18 +18,23 @@ SAFE_KEY={"tab","up","down","left","right","pageup","pagedown","home","end"}
 NAV=re.compile(r"^(?:开始|继续|下一步|上一步|返回|选择|进入|打开|训练|练习|每日|日常|任务|模式|主页|菜单|完成|查看|详情|开始练习|继续练习|训练模式|练习模式|每日任务|日常任务|start|continue|next|back|select|enter|open|training|practice|daily|task|mode|home|menu|finish|view|details|start practice|continue practice|training mode|practice mode|daily task|daily tasks|finish practice|start training|daily challenge)$",re.I)
 
 def request(text):
-    if tasks.read_only_question(text):return None
     s=tasks.command_text(text)
+    if re.match(r"^(?:怎么|如何|为什么|解释|介绍|不要|别|只回答|仅回答)",s):return None
     m=PREFIX.fullmatch(s)
-    if m and 1<=len(m[1].strip())<=1000:return m[1].strip()
-    # Natural "open an installed app, then complete its daily task" form.
-    if re.match(r"^(?:打开|启动).{1,70}?(?:，|,|然后|接着|并)",s) and re.search(r"(?:完成|日常|任务|模式)",s):return s
+    if m:s=m[1].strip()
+    # A status question attached to an explicit open command remains an action,
+    # even if the sentence ends with 吗 or 没. Never answer it as ordinary chat.
+    if re.match(r"^(?:打开|启动).{1,70}?(?:，|,|然后|接着|并)",s) and re.search(r"(?:完成|日常|任务|模式|状态|进度)",s):return s
+    if status_agent.requested(s):return s
+    if tasks.read_only_question(text):return None
+    if m and 1<=len(s)<=1000:return s
     return None
 
 def split_launch(goal):
     m=re.fullmatch(r"(?:打开|启动)\s*(.{1,70}?)(?:[，,]\s*(?:然后|接着)?|然后|接着|并)\s*(.+)",goal,re.S)
     if not m:return None,goal
     name=m[1].strip()
+    if name.startswith("我的") and len(name)>2:name=name[2:].strip()
     req=tasks.direct_request("打开"+name)
     if req and req["kind"] in ("open_builtin","open_installed"):return (name,req),m[2]
     return None,goal
@@ -145,6 +151,13 @@ def schema(targets,vision=False,verifier=False):
 
 def prompt(goal,targets,trace,failed,vision=False):
     recent=[{"clicked":x["label"],"screen_changed":x["changed"]} for x in trace[-4:]]
+    if status_agent.requested(goal):
+        return ("READ ONLY. Navigate to the live daily status page to inspect the user's task status. Do NOT complete tasks, claim rewards, begin challenges, change settings, or input text. "
+            "Choose click + ID only for a clearly read-only navigation label (task list, daily, progress, details, guide, menu). Never guess buttons or numbers. "
+            "If no safe navigation target is visible choose vision/error. If status is visible choose done; code will read literal OCR evidence, not your answer. "
+            "Goal: "+goal+"\nVisible controls: "+json.dumps(targets,ensure_ascii=False,separators=(",",":"))+
+            "\nPrevious observed navigation: "+json.dumps(recent,ensure_ascii=False)+"\nFailed labels: "+json.dumps(failed,ensure_ascii=False))
+
     return ("You are a desktop agent. Continue the user's GOAL, one step at a time. "
         "A changed page means progress, NOT success. Keep navigating toward the goal. "
         "Choose click + visible ID for the best matching next navigation/control, even if more steps are needed. "

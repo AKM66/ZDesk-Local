@@ -45,7 +45,7 @@ def browser_request(goal):
         if url:return {"kind":"browser","command":"navigate","url":url,"label":"在当前标签页打开 "+url}
     return None
 
-def window_executable(hwnd):
+def window_executable_path(hwnd):
     pid=w.DWORD()
     if not hwnd:return ""
     U.GetWindowThreadProcessId(hwnd,c.byref(pid))
@@ -53,8 +53,12 @@ def window_executable(hwnd):
     if not handle:return ""
     try:
         buf=c.create_unicode_buffer(32768);length=w.DWORD(len(buf))
-        return Path(buf.value).name.casefold() if K.QueryFullProcessImageNameW(handle,0,buf,c.byref(length)) else ""
+        return buf.value if K.QueryFullProcessImageNameW(handle,0,buf,c.byref(length)) else ""
     finally:K.CloseHandle(handle)
+
+def window_executable(hwnd):
+    path=window_executable_path(hwnd)
+    return Path(path).name.casefold() if path else ""
 
 def is_browser(hwnd):
     return window_executable(hwnd) in BROWSERS

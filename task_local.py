@@ -31,6 +31,7 @@ APP_ALIASES={
     "谷歌浏览器":("googlechrome","chrome"),
     "火狐浏览器":("mozillafirefox","firefox"),
     "文件资源管理器":("文件资源管理器","fileexplorer"),
+    "崩铁":("崩铁","崩坏：星穹铁道","崩坏:星穹铁道","崩坏星穹铁道","honkaistarrail","starrail"),
 }
 _BLOCK_APP=re.compile(r"^(?:cmd|powershell|pwsh|命令提示符|终端|注册表编辑器|regedit|taskschd|services)(?:\.exe)?$",re.I)
 
@@ -41,7 +42,7 @@ def command_text(goal):
     value=goal.strip()
     # Common conversational prefixes are not part of the command target.
     for _ in range(2):
-        value=re.sub(r"^(?:麻烦你|麻烦|请你|请|你能不能帮我|你可以帮我|你能帮我|你帮我|帮我|给我|我想让你|我想|能不能帮我|能不能|可以帮我|你能不能|你可以|可以|替我)\s*","",value,count=1)
+        value=re.sub(r"^(?:麻烦你|麻烦|请你|请|你能不能帮我|你可以帮我|你能帮我|你帮我|帮我|给我|我想让你|我想|能不能帮我|能不能|可以帮我|你能不能|你可以|可以|替我|去(?=打开|启动|进入|查看|看下|看看|检查|查询|操作|执行))\s*","",value,count=1)
     value=value.strip(" 。！!？?")
     m=re.fullmatch(r"把(.{1,80}?)打开(?:一下)?(?:吧)?",value)
     if m:value="打开"+m.group(1)
@@ -85,6 +86,7 @@ def direct_request(goal):
     if not m:return None
     verb=value[:2]
     target=m.group(1).strip()
+    if target.startswith("我的") and 2<len(target)<=82 and not re.search(r"[\\/:]",target):target=target[2:].strip()
     if re.search(r"[；;，,]|然后|接着|之后|并(?:输入|点击|搜索|打开|运行)|再(?:输入|点击|打开)",target):return None
     if verb=="运行":return None
     if re.fullmatch(r"[A-Za-z]:[\\/].*",target):
