@@ -12,6 +12,9 @@ from tray_local import TrayIcon
 
 BG="#19222f"
 FIELD="#273442"
+FIELD_FOCUS="#31475b"
+FIELD_FOCUS_RIM="#b5e6ff"
+FIELD_FOCUS_HALO="#658caf"
 PANEL="#202c3b"
 TEXT="#eff5fc"
 MUTED="#9caec2"
@@ -22,6 +25,18 @@ DANGER="#f5a2a8"
 KEY="#010203"
 USER=ctypes.windll.user32
 KERNEL=ctypes.windll.kernel32
+
+def composer_image(w,h,focused=False,scale=1):
+    """Render only the composer shell; focus does not change its geometry."""
+    im=Image.new("RGB",(w,h),BG);d=ImageDraw.Draw(im)
+    if focused:
+        d.rounded_rectangle((0,0,w-1,h-1),radius=h//2,fill=FIELD_FOCUS_HALO)
+        d.rounded_rectangle((1,1,w-2,h-2),radius=h//2-1,fill=FIELD_FOCUS,outline=FIELD_FOCUS_RIM,width=max(2,round(2*scale)))
+        d.rounded_rectangle((4,4,w-5,h-5),radius=max(1,h//2-4),outline="#4c718b",width=1)
+    else:
+        d.rounded_rectangle((1,1,w-2,h-2),radius=h//2-1,fill=FIELD,outline="#5b8299",width=1)
+        d.rounded_rectangle((3,3,w-4,h-4),radius=h//2-3,outline="#3b5368",width=1)
+    return im
 
 class GlobalHotkey:
     """Register only Ctrl+Shift+Space; never poll or record arbitrary keystrokes."""
@@ -260,15 +275,16 @@ class Overlay:
         win.grab_set()
     def make_composer(self):
         a=self.app
-        field=tk.Canvas(self.body,bg=BG,height=self.px(49),highlightthickness=0,bd=0)
+        self.composer_focused=False
+        field=tk.Canvas(self.body,bg=BG,height=self.px(49),highlightthickness=0,bd=0,cursor="xterm")
+        self.composer_field=field
         field.pack(fill="x")
-        inner=tk.Frame(field,bg=FIELD,bd=0)
+        inner=tk.Frame(field,bg=FIELD,bd=0,cursor="xterm")
+        self.composer_inner=inner
         def draw_field(event=None):
             w,h=max(2,field.winfo_width()),max(2,field.winfo_height())
             if w<20 or h<20:return
-            im=Image.new("RGB",(w,h),BG);d=ImageDraw.Draw(im)
-            d.rounded_rectangle((1,1,w-2,h-2),radius=h//2-1,fill=FIELD,outline="#5b8299",width=1)
-            d.rounded_rectangle((3,3,w-4,h-4),radius=h//2-3,outline="#3b5368",width=1)
+            im=composer_image(w,h,self.composer_focused,self.scale)
             field._photo=ImageTk.PhotoImage(im)
             field.delete("glass")
             field.create_image(0,0,image=field._photo,anchor="nw",tags=("glass",))
@@ -277,12 +293,18 @@ class Overlay:
             if hasattr(field,"_inner"):
                 field.itemconfigure(field._inner,width=w-2*inset,height=h-2*vy)
             else:field._inner=field.create_window(inset,vy,anchor="nw",window=inner,width=w-2*inset,height=h-2*vy)
+        self.redraw_composer=draw_field
         field.bind("<Configure>",draw_field)
+        field.bind("<Button-1>",lambda e:a.goal.focus_set())
+        inner.bind("<Button-1>",lambda e:a.goal.focus_set())
         a.goal=tk.Text(inner,height=1,wrap="word",font=self.font(11),fg=TEXT,bg=FIELD,
-                       insertbackground=ACCENT,selectbackground="#37617e",selectforeground=TEXT,
+                       insertbackground="#e8f8ff",insertwidth=self.px(2),insertontime=650,insertofftime=400,
+                       cursor="xterm",selectbackground="#37617e",selectforeground=TEXT,
                        relief="flat",bd=0,highlightthickness=0,padx=0,pady=0,undo=True)
         a.goal.bind("<Return>",a.enter_chat)
         a.goal.bind("<Shift-Return>",lambda e:None)
+        a.goal.bind("<FocusIn>",lambda e:self.set_composer_focus(True),add="+")
+        a.goal.bind("<FocusOut>",lambda e:self.set_composer_focus(False),add="+")
         a.chat_send=self.button(inner,"↑  发送",a.start_chat,primary=True)
         a.chat_send._hint="发送 / 执行（Enter）"
         a.chat_send.config(bg=FIELD,activebackground=FIELD)
@@ -296,23 +318,42 @@ class Overlay:
         a.chat_screen.config(bg=FIELD,activebackground="#35495b")
         a.chat_screen.pack(side="right")
         a.goal.pack(side="left",fill="both",expand=True)
-        self.placeholder=tk.Label(a.goal,text="告诉 ZDesk，你想做什么？",fg="#8396ab",bg=FIELD,font=self.font(11))
+        self.placeholder=tk.Label(a.goal,text="告诉 ZDesk，你想做什么？",fg="#9caec2",bg=FIELD,font=self.font(11),cursor="xterm")
         self.placeholder.place(x=0,y=0)
-        self.placeholder.bind("<Button-1>",lambda e:a.goal.focus_set())
+        def focus_placeholder(event):
+            a.goal.focus_set()
+            return "break"
+        self.placeholder.bind("<Button-1>",focus_placeholder)
         a.goal.bind("<<Modified>>",self.sync_placeholder)
         a.goal.edit_modified(False)
-    def sync_placeholder(self,event=None):
-        a=self.app
-        if a.goal.get("1.0","end").strip():self.placeholder.place_forget()
+    def set_composer_focus(self,focused):
+        self.composer_focused=bool(focused)
+        color=FIELD_FOCUS if self.composer_focused else FIELD
+        self.composer_inner.configure(bg=color)
+        self.app.goal.configure(bg=color)
+        self.placeholder.configure(bg=color)
+        for button in (self.app.chat_send,self.app.voice_button,self.app.chat_screen):
+            button.configure(bg=color,activebackground="#415a70" if focused else "#35495b")
+        self.redraw_composer()
+        self._sync_composer_placeholder()
+        if hasattr(self,"hint"):
+            self.hint.configure(text="输入中 · Enter ↵" if focused else "Enter ↵",fg=ACCENT if focused else "#8699ad")
+    def _sync_composer_placeholder(self):
+        # When the empty composer owns the focus, its blinking caret must not
+        # be covered by the placeholder label at the exact same position.
+        if self.composer_focused or self.app.goal.get("1.0","end").strip():
+            self.placeholder.place_forget()
         else:self.placeholder.place(x=0,y=0)
-        a.goal.edit_modified(False)
+    def sync_placeholder(self,event=None):
+        self._sync_composer_placeholder()
+        self.app.goal.edit_modified(False)
     def make_status(self):
         frame=tk.Frame(self.body,bg=BG);frame.pack(fill="x",pady=(self.px(8),0))
         line=tk.Frame(frame,bg=BG);line.pack(fill="x")
         self.state_text=tk.StringVar(value="● 就绪 · 本地运行")
         self.status=self.label(line,fg="#9dd6c4",anchor="w",textvariable=self.state_text)
         self.status.pack(side="left",fill="x",expand=True)
-        self.hint=self.label(line,"Enter ↵",fg="#8699ad")
+        self.hint=self.label(line,"输入中 · Enter ↵" if self.composer_focused else "Enter ↵",fg=ACCENT if self.composer_focused else "#8699ad")
         self.hint.pack(side="right")
         self.app.stop=self.button(line,"■ 停止",lambda:self.app.finish("已停止。"),danger=True)
         self.app.stop.config(state="disabled")
@@ -495,6 +536,7 @@ class Overlay:
         if self.busy or self.voice_state!="off":self.app.finish("已停止。")
         self.hide_tip()
         self.user_hidden=True
+        self.set_composer_focus(False)
         self.root.withdraw()
     def escape(self,event=None):
         if self.busy or self.voice_state!="off":self.app.finish("已通过 Esc 停止。")

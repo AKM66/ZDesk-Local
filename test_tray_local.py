@@ -7,13 +7,14 @@ class TrayTests(unittest.TestCase):
     def make_ui(self,ready=False,shortcut=False):
         ui=Overlay.__new__(Overlay);ui.root=MagicMock();ui.app=MagicMock()
         ui.tray_ready=ready;ui.shortcut=shortcut;ui.busy=False
-        ui.voice_state="off";ui.user_hidden=False;ui.hide_tip=MagicMock()
+        ui.voice_state="off";ui.user_hidden=False;ui.hide_tip=MagicMock();ui.set_composer_focus=MagicMock()
         return ui
     def test_hide_uses_tray_without_hotkey(self):
         ui=self.make_ui(ready=True,shortcut=False)
         ui.hide()
         ui.root.withdraw.assert_called_once()
         self.assertTrue(ui.user_hidden)
+        ui.set_composer_focus.assert_called_once_with(False)
     def test_hide_preserves_window_without_recovery(self):
         ui=self.make_ui()
         ui.hide()
