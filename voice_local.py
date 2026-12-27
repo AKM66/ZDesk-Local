@@ -1,9 +1,12 @@
 """Local-only Windows Chinese speech. No audio recording files or cloud APIs."""
 import base64
 import json
+import os
+import queue
 import re
 import subprocess
 import threading
+import time
 from pathlib import Path
 import sys
 
@@ -98,27 +101,165 @@ def validate_neural():
     return result
 
 
+def _worker_handle(pid):
+    """Pin the real Windows child identity, not a reusable PID."""
+    if os.name!="nt":return None
+    import ctypes
+    from ctypes import wintypes as wt
+    k=ctypes.WinDLL("kernel32",use_last_error=True)
+    k.OpenProcess.argtypes=(wt.DWORD,wt.BOOL,wt.DWORD)
+    k.OpenProcess.restype=wt.HANDLE
+    handle=k.OpenProcess(0x00100001,False,pid) # SYNCHRONIZE | PROCESS_TERMINATE
+    if not handle:raise OSError("无法确认本地语音工作进程")
+    return handle
+
+
+def _terminate_worker_handle(handle):
+    if handle is None:return
+    import ctypes
+    from ctypes import wintypes as wt
+    k=ctypes.WinDLL("kernel32",use_last_error=True)
+    k.TerminateProcess.argtypes=(wt.HANDLE,wt.UINT)
+    k.TerminateProcess.restype=wt.BOOL
+    k.TerminateProcess(handle,1)
+
+
+def _close_worker_handle(handle):
+    if handle is None:return
+    import ctypes
+    from ctypes import wintypes as wt
+    k=ctypes.WinDLL("kernel32",use_last_error=True)
+    k.WaitForSingleObject.argtypes=(wt.HANDLE,wt.DWORD)
+    k.WaitForSingleObject.restype=wt.DWORD
+    k.CloseHandle.argtypes=(wt.HANDLE,)
+    k.CloseHandle.restype=wt.BOOL
+    k.WaitForSingleObject(handle,3000)
+    k.CloseHandle(handle)
+
+
 class VoiceBackend:
-    def __init__(self):
+    """Serial, killable half-duplex voice and an optional warm neural worker."""
+    def __init__(self,idle_seconds=120):
         self._lock=threading.Lock()
         self._serial=threading.Lock()
-        self._process=None
+        self._process=None  # currently active native or neural child
         self._generation=0
         self._failed_neural=set()
+        self._disposed=False
+        self._neural=None
+        self._inbox=None
+        self._reader=None
+        self._worker_pid=None
+        self._worker_handle=None
+        self._idle_seconds=max(.05,float(idle_seconds))
+        self._idle_timer=None
+        self._request_id=0
+
+    @property
+    def neural_pid(self):
+        with self._lock:
+            return self._worker_pid if self._neural is not None and self._neural.poll() is None else None
+
+    @staticmethod
+    def _read_lines(p,inbox):
+        try:
+            while True:
+                line=p.stdout.readline(32769)
+                if not isinstance(line,bytes) or not line or len(line)>32768 or not line.endswith(b"\n"):break
+                # Only one request may be in flight; unexpected floods fail closed.
+                try:inbox.put_nowait(line)
+                except queue.Full:break
+        except (OSError,ValueError,AttributeError):
+            pass
+        finally:
+            try:inbox.put_nowait(None)
+            except queue.Full:pass
+
+    @staticmethod
+    def _reap(p,reader,handle):
+        try:
+            try:p.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                try:p.kill();p.wait(timeout=2)
+                except (OSError,subprocess.TimeoutExpired):pass
+            if reader is not None:reader.join(timeout=1)
+        except (OSError,AttributeError,RuntimeError):
+            pass
+        finally:
+            if handle is not None:
+                try:_close_worker_handle(handle)
+                except OSError:pass
+            # Worker no longer owns audio. Close every pipe, even on failure.
+            for pipe in (p.stdin,p.stdout,p.stderr):
+                if pipe is not None:
+                    try:pipe.close()
+                    except (OSError,ValueError):pass
+
+    def _clear_idle_locked(self):
+        if self._idle_timer is not None:
+            self._idle_timer.cancel()
+            self._idle_timer=None
+
+    def _drop_neural_locked(self,expected=None):
+        p=self._neural
+        if p is None or (expected is not None and p is not expected):return
+        self._clear_idle_locked()
+        reader,handle=self._reader,self._worker_handle
+        self._neural=self._inbox=self._reader=None
+        self._worker_pid=self._worker_handle=None
+        if self._process is p:self._process=None
+        # The child may be a Windows venv redirector. Terminate the pinned
+        # interpreter too; an early-start watchdog also watches redirector death.
+        if handle is not None:
+            try:_terminate_worker_handle(handle)
+            except OSError:pass
+        if p.poll() is None:
+            try:p.kill()
+            except OSError:pass
+        threading.Thread(target=self._reap,args=(p,reader,handle),daemon=True).start()
+
+    def _schedule_idle_locked(self,p):
+        self._clear_idle_locked()
+        def expire():
+            with self._lock:
+                if self._idle_timer is timer and self._process is None and self._neural is p:
+                    self._drop_neural_locked(p)
+        timer=threading.Timer(self._idle_seconds,expire)
+        self._idle_timer=timer
+        timer.daemon=True
+        timer.start()
+
+    def _cancel_locked(self):
+        self._generation+=1
+        p=self._process
+        if p is not None and p is not self._neural and p.poll() is None:
+            try:p.terminate()
+            except OSError:pass
+        self._drop_neural_locked()
 
     def cancel(self):
+        """Interrupt current turn, discard warm worker, reusable afterwards."""
+        with self._lock:self._cancel_locked()
+
+    def stop(self):
+        """End the voice session, including any cached process; can re-enable."""
         with self._lock:
-            self._generation+=1
-            p=self._process
-            if p is not None and p.poll() is None:
-                try:p.terminate()
-                except OSError:pass
+            self._cancel_locked()
+            self._failed_neural.clear()
+
+    def dispose(self):
+        """Permanent shutdown, blocks any late UI callbacks from opening audio."""
+        with self._lock:
+            self._disposed=True
+            self._cancel_locked()
+            self._failed_neural.clear()
 
     def _check(self,generation,cancelled):
-        if generation!=self._generation or cancelled():
+        if self._disposed or generation!=self._generation or cancelled():
             raise VoiceCancelled()
 
     def _run(self,command,kind,text,timeout,generation,cancelled):
+        # Existing Windows System.Speech one-shot fallback.
         with self._lock:
             self._check(generation,cancelled)
             p=subprocess.Popen(command,stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE,
@@ -126,18 +267,15 @@ class VoiceBackend:
             self._process=p
         try:
             payload=json.dumps({"kind":kind,"text":text},ensure_ascii=False).encode("utf-8")
-            try:
-                stdout,_=p.communicate(input=payload,timeout=timeout)
+            try:stdout,_=p.communicate(input=payload,timeout=timeout)
             except subprocess.TimeoutExpired:
                 p.kill();p.communicate()
                 with self._lock:self._check(generation,cancelled)
                 raise RuntimeError("本地语音处理超时")
             with self._lock:self._check(generation,cancelled)
-            if p.returncode:
-                raise RuntimeError("本地语音引擎未正常结束")
+            if p.returncode:raise RuntimeError("本地语音引擎未正常结束")
             try:result=json.loads(stdout.decode("utf-8-sig").strip())
-            except (UnicodeError,ValueError):
-                raise RuntimeError("本地语音引擎返回了无效结果")
+            except (UnicodeError,ValueError):raise RuntimeError("本地语音引擎返回了无效结果")
             if not isinstance(result,dict) or not result.get("ok"):
                 raise RuntimeError(str(result.get("error","语音处理失败"))[:250] if isinstance(result,dict)
                                    else "本地语音引擎返回了无效结果")
@@ -146,32 +284,105 @@ class VoiceBackend:
             with self._lock:
                 if self._process is p:self._process=None
 
+    def _start_locked(self,command):
+        self._drop_neural_locked()
+        args=[*command,"--persistent","--parent-pid",str(os.getpid())]
+        p=subprocess.Popen(args,stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,
+                           creationflags=getattr(subprocess,"CREATE_NO_WINDOW",0))
+        inbox=queue.Queue(maxsize=8)
+        reader=threading.Thread(target=self._read_lines,args=(p,inbox),daemon=True)
+        self._neural=p;self._inbox=inbox;self._reader=reader
+        reader.start()
+        return p,inbox
+
+    def _next_message(self,p,inbox,deadline,generation,cancelled):
+        while True:
+            with self._lock:self._check(generation,cancelled)
+            remaining=deadline-time.monotonic()
+            if remaining<=0:raise RuntimeError("本地神经语音处理超时")
+            try:line=inbox.get(timeout=min(.08,remaining))
+            except queue.Empty:
+                if p.poll() is not None:raise RuntimeError("本地神经语音工作进程已退出")
+                continue
+            with self._lock:self._check(generation,cancelled)
+            if line is None:raise RuntimeError("本地神经语音工作进程已退出")
+            try:obj=json.loads(line.decode("utf-8"))
+            except (UnicodeError,ValueError):raise RuntimeError("本地神经语音协议无效")
+            if not isinstance(obj,dict):raise RuntimeError("本地神经语音协议无效")
+            return obj
+
+    def _run_neural(self,command,kind,text,timeout,generation,cancelled):
+        with self._lock:
+            self._check(generation,cancelled)
+            self._clear_idle_locked()
+            fresh=self._neural is None or self._neural.poll() is not None
+            if fresh:p,inbox=self._start_locked(command)
+            else:p,inbox=self._neural,self._inbox
+            self._process=p
+            self._request_id+=1
+            request_id=self._request_id
+        succeeded=False
+        try:
+            deadline=time.monotonic()+timeout
+            if fresh:
+                ready=self._next_message(p,inbox,min(deadline,time.monotonic()+8),generation,cancelled)
+                pid=ready.get("worker_pid")
+                if ready.get("event")!="ready" or ready.get("ok") is not True or type(pid) is not int or pid<=0:
+                    raise RuntimeError("本地神经语音工作进程没有正确就绪")
+                with self._lock:
+                    self._check(generation,cancelled)
+                    self._worker_pid=pid
+                    if pid!=p.pid:self._worker_handle=_worker_handle(pid)
+            payload=(json.dumps({"id":request_id,"kind":kind,"text":text},ensure_ascii=False)+"\n").encode("utf-8")
+            if len(payload)>16384:raise RuntimeError("语音请求过长")
+            # One bounded write and one response. All cancellations retire the
+            # process; a late result from a previous process cannot be reused.
+            p.stdin.write(payload);p.stdin.flush()
+            result=self._next_message(p,inbox,deadline,generation,cancelled)
+            if result.get("id")!=request_id or result.get("worker_pid")!=self._worker_pid:
+                raise RuntimeError("本地神经语音请求编号不匹配")
+            if not result.get("ok"):raise RuntimeError(str(result.get("error","本地神经语音失败"))[:250])
+            with self._lock:self._check(generation,cancelled)
+            succeeded=True
+            return result
+        except (BrokenPipeError,OSError,ValueError):
+            with self._lock:self._check(generation,cancelled)
+            raise RuntimeError("本地神经语音连接已中断")
+        finally:
+            with self._lock:
+                if self._process is p:self._process=None
+                if self._neural is p:
+                    if succeeded and generation==self._generation and not self._disposed:
+                        self._schedule_idle_locked(p)
+                    else:self._drop_neural_locked(p)
+
     def call(self,kind,text="",cancelled=lambda:False,timeout=30):
         with self._lock:
             generation=self._generation
             self._check(generation,cancelled)
-        # A freshly enabled mic may have to wait briefly for the terminated
-        # previous turn to release its device. Never start two turns in parallel.
-        while not self._serial.acquire(timeout=.10):
+        # A newly enabled mic may need to wait for the terminated prior turn.
+        while not self._serial.acquire(timeout=.08):
             with self._lock:self._check(generation,cancelled)
         try:
             with self._lock:self._check(generation,cancelled)
             command=neural_helper_command() if kind not in self._failed_neural else None
             if command:
                 try:
-                    # Includes bounded 17 sec endpoint timeout and model loading.
+                    # Includes bounded endpoint timeout and cold model loading.
                     neural_timeout=max(timeout,35 if kind=="recognize" else 45)
-                    result=self._run(command,kind,text,neural_timeout,generation,cancelled)
+                    result=self._run_neural(command,kind,text,neural_timeout,generation,cancelled)
                     result["backend"]="neural"
                     if kind=="recognize":
-                        # SenseVoice does not expose calibrated transcription confidence.
                         result["confidence"]=None
                         result["grammar"]="neural"
                     return result
                 except VoiceCancelled:raise
                 except (RuntimeError,OSError,ValueError):
-                    with self._lock:self._check(generation,cancelled)
-                    self._failed_neural.add(kind)
+                    with self._lock:
+                        self._check(generation,cancelled)
+                        self._failed_neural.add(kind)
+                    if kind=="selftest":raise
+            if kind=="selftest":raise RuntimeError("已验证的神经语音未就绪")
             result=self._run(helper_command(),kind,text,timeout,generation,cancelled)
             result["backend"]="windows"
             return result
@@ -182,6 +393,9 @@ class VoiceBackend:
     def speak(self,text,cancelled=lambda:False):
         return self.call("speak",speech_text(text),cancelled,timeout=90)
     def probe(self):return self.call("probe")
+    def neural_selftest(self,cancelled=lambda:False):
+        """Memory-only real engine roundtrip, never native microphone/playback."""
+        return self.call("selftest",cancelled=cancelled,timeout=45)
 
 
 def speech_text(text):

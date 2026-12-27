@@ -2,6 +2,7 @@
 import ctypes
 from ctypes import wintypes
 import queue
+import re
 import threading
 import tkinter as tk
 from tkinter import ttk
@@ -418,17 +419,20 @@ class Overlay:
         first=str(value).splitlines()[0] if value else ""
         if self.busy:short="● "+first[:33]
         elif first.startswith("已请求"):short="✓ 已发出请求"
-        elif first.startswith("已执行") or first.startswith("任务结束"):short="✓ 任务已结束"
+        elif first.startswith(("已执行","任务结束","智能体任务完成","已完成本地工作流","已处理","已通过浏览器查找框")):short="✓ 任务已结束"
         elif "失败" in first or "未完成" in first or "错误" in first:short="! 操作未完成"
         elif "停止" in first:short="◇ 已停止"
         elif "回答完成" in first:short="✓ 回答完成"
         else:short="◇ "+first[:22]
+        if not self.busy:
+            timing=re.search(r"(?:总耗时\s*|·\s*)(\d+(?:\.\d+)?)\s*秒",str(value))
+            if timing:short=short+" · "+timing[1]+"秒"
         self.state_text.set(short)
         if self.hud_visible:self.hud_text.set(first[:52])
     def set_voice_state(self,state):
         self.voice_state=state
         active=state!="off"
-        self.icon_state(self.app.voice_button,active,"停止语音对话" if active else "开启语音对话")
+        self.icon_state(self.app.voice_button,active,"打断播报并继续聆听" if state=="speaking" else "停止语音对话" if active else "开启语音对话")
         labels={"listening":"● 正在监听 · 本地麦克风","thinking":"● 正在思考 / 执行","speaking":"● 本地语音播报","review":"◇ 请检查识别文字并发送"}
         if active:self.state_text.set(labels.get(state,"● 语音模式"))
         if state=="off" and not self.busy:self.state_text.set("◇ 就绪 · 本地")
@@ -500,6 +504,7 @@ class Overlay:
     def close(self):
         self.app.generation+=1
         self.app.stop_voice(quiet=True)
+        self.app.voice_backend.dispose()
         self.hide_tip()
         self.hotkey.close()
         self.tray.close()

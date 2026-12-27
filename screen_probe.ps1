@@ -99,17 +99,17 @@ try {
                                 elseif ($role -eq 'Edit') { $editable=$true }
                             } catch {}
                         }
-                        $runtime=@();$invokable=$false;$value='';$automationId=''
+                        $runtime=@();$invokable=$false;$value='';$valueKnown=$false;$automationId=''
                         try { $runtime=@($e.GetRuntimeId()); $automationId=[string]$c.AutomationId } catch {}
                         try { $ip=$null;$invokable=$e.TryGetCurrentPattern([Windows.Automation.InvokePattern]::Pattern,[ref]$ip) } catch {}
                         if ($editable -and $c.HasKeyboardFocus) {
                             try {
                                 $vp2=$null;$tp=$null
-                                if($e.TryGetCurrentPattern([Windows.Automation.ValuePattern]::Pattern,[ref]$vp2)){ $value=[string]$vp2.Current.Value }
-                                elseif($e.TryGetCurrentPattern([Windows.Automation.TextPattern]::Pattern,[ref]$tp)){ $value=[string]$tp.DocumentRange.GetText(300) }
+                                if($e.TryGetCurrentPattern([Windows.Automation.ValuePattern]::Pattern,[ref]$vp2)){ $value=[string]$vp2.Current.Value; $valueKnown=$true }
+                                elseif($e.TryGetCurrentPattern([Windows.Automation.TextPattern]::Pattern,[ref]$tp)){ $value=[string]$tp.DocumentRange.GetText(300); $valueKnown=$true }
                             } catch {}
                         }
-                        $uia.Add([ordered]@{source='uia';text=$name.Substring(0,[Math]::Min(100,$name.Length));role=$role;rect=@([int]$b.Left,[int]$b.Top,[int]$b.Right,[int]$b.Bottom);focused=[bool]$c.HasKeyboardFocus;editable=$editable;runtime_id=$runtime;invokable=[bool]$invokable;automation_id=$automationId.Substring(0,[Math]::Min(80,$automationId.Length));value=$value.Substring(0,[Math]::Min(300,$value.Length))})
+                        $uia.Add([ordered]@{source='uia';text=$name.Substring(0,[Math]::Min(100,$name.Length));role=$role;rect=@([int]$b.Left,[int]$b.Top,[int]$b.Right,[int]$b.Bottom);focused=[bool]$c.HasKeyboardFocus;editable=$editable;runtime_id=$runtime;invokable=[bool]$invokable;automation_id=$automationId.Substring(0,[Math]::Min(80,$automationId.Length));value=$value.Substring(0,[Math]::Min(300,$value.Length));value_known=[bool]$valueKnown})
                     }
                 }
                 $child=$walker.GetFirstChild($e)

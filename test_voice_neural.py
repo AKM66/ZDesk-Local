@@ -1,8 +1,11 @@
 import json
 import tempfile
+import threading
+import time
+import sys
 import unittest
 from pathlib import Path
-from unittest.mock import Mock,patch
+from unittest.mock import Mock,MagicMock,patch
 import voice_local as voice
 import task_local as tasks
 
@@ -26,44 +29,132 @@ class NeuralVoiceTests(unittest.TestCase):
         self.assertEqual(voice.decision(self.result("停止语音"),tasks.route_intent)[0],"stop")
         self.assertEqual(voice.decision(self.result(""),tasks.route_intent)[0],"empty")
 
-    def process(self,value,returncode=0):
-        process=Mock()
-        process.returncode=returncode
-        process.poll.return_value=None
-        process.communicate.return_value=(json.dumps(value,ensure_ascii=False).encode(),"".encode())
-        return process
+    @staticmethod
+    def fixture_command():
+        source="""
+import json,os,sys,time
+pid=os.getpid()
+print(json.dumps({"event":"ready","ok":True,"worker_pid":pid}),flush=True)
+for raw in sys.stdin:
+    request=json.loads(raw)
+    if request.get("text")=="slow":time.sleep(8)
+    response={"ok":True,"id":request["id"],"worker_pid":pid,"text":"hello","confidence":0.99}
+    print(json.dumps(response),flush=True)
+"""
+        return [sys.executable,"-B","-c",source]
 
     def test_successful_neural_call_never_claims_calibrated_confidence(self):
-        p=self.process({"ok":True,"text":"你好","confidence":.99})
-        with patch("voice_local.neural_helper_command",return_value=["local-python","worker"]), \
-             patch("voice_local.subprocess.Popen",return_value=p) as spawn:
-            result=voice.VoiceBackend().recognize()
-        self.assertIsNone(result["confidence"])
-        self.assertEqual(result["backend"],"neural")
-        self.assertEqual(result["grammar"],"neural")
-        self.assertEqual(spawn.call_args.args[0],["local-python","worker"])
+        with patch("voice_local.neural_helper_command",return_value=self.fixture_command()):
+            backend=voice.VoiceBackend()
+            try:
+                first=backend.recognize()
+                second=backend.recognize()
+                self.assertIsNone(first["confidence"])
+                self.assertEqual(first["backend"],"neural")
+                self.assertEqual(first["grammar"],"neural")
+                self.assertEqual(first["worker_pid"],second["worker_pid"])
+                self.assertNotEqual(first["id"],second["id"])
+                self.assertEqual(backend.neural_pid,first["worker_pid"])
+            finally:backend.dispose()
 
     def test_runtime_error_falls_back_to_windows_and_does_not_retry_bad_kind(self):
-        fail=self.process({"ok":False,"error":"device missing"})
-        native=self.process({"ok":True,"text":"你好","confidence":.7})
+        native={"ok":True,"text":"你好","confidence":.7}
         with patch("voice_local.neural_helper_command",return_value=["local-python","worker"]), \
-             patch("voice_local.helper_command",return_value=["powershell.exe","script"]), \
-             patch("voice_local.subprocess.Popen",side_effect=[fail,native,native]) as spawn:
+             patch("voice_local.helper_command",return_value=["powershell.exe","script"]):
             backend=voice.VoiceBackend()
-            self.assertEqual(backend.recognize()["backend"],"windows")
-            self.assertEqual(backend.recognize()["backend"],"windows")
-        self.assertEqual([c.args[0][0] for c in spawn.call_args_list],
-                         ["local-python","powershell.exe","powershell.exe"])
+            try:
+                with patch.object(backend,"_run_neural",side_effect=RuntimeError("device missing")) as neural, \
+                     patch.object(backend,"_run",side_effect=lambda *args:dict(native)) as fallback:
+                    self.assertEqual(backend.recognize()["backend"],"windows")
+                    self.assertEqual(backend.recognize()["backend"],"windows")
+                    neural.assert_called_once()
+                    self.assertEqual(fallback.call_count,2)
+                backend.stop()
+                # A new explicitly enabled voice session can retry the neural model.
+                with patch.object(backend,"_run_neural",return_value=dict(native)) as neural:
+                    self.assertEqual(backend.recognize()["backend"],"neural")
+                    neural.assert_called_once()
+            finally:backend.dispose()
 
-    def test_cancelled_neural_turn_does_not_fall_back(self):
-        backend=voice.VoiceBackend()
-        p=self.process({"ok":False,"error":"aborted"})
-        p.communicate.side_effect=lambda **_: (backend.cancel() or b'{"ok":false}',b"")
-        with patch("voice_local.neural_helper_command",return_value=["local-python","worker"]), \
-             patch("voice_local.subprocess.Popen",return_value=p) as spawn:
+    def wait_for_pid(self,backend,seconds=5):
+        until=time.monotonic()+seconds
+        while time.monotonic()<until:
+            if backend.neural_pid:return backend.neural_pid
+            time.sleep(.015)
+        self.fail("worker did not finish handshake")
+
+    def test_cancelled_neural_turn_does_not_fall_back_and_restarts(self):
+        with patch("voice_local.neural_helper_command",return_value=self.fixture_command()):
+            backend=voice.VoiceBackend()
+            cancel_result=[]
+            def run():
+                try:backend.call("recognize","slow")
+                except Exception as exc:cancel_result.append(exc)
+            thread=threading.Thread(target=run,daemon=True)
+            try:
+                with patch.object(backend,"_run",side_effect=AssertionError("unexpected native fallback")):
+                    thread.start()
+                    old_pid=self.wait_for_pid(backend)
+                    backend.cancel()
+                    thread.join(timeout=4)
+                    self.assertFalse(thread.is_alive())
+                    self.assertEqual(len(cancel_result),1)
+                    self.assertIsInstance(cancel_result[0],voice.VoiceCancelled)
+                    self.assertIsNone(backend.neural_pid)
+                    resumed=backend.recognize()
+                    self.assertNotEqual(resumed["worker_pid"],old_pid)
+                    self.assertEqual(resumed["text"],"hello")
+            finally:backend.dispose()
+
+    def test_idle_retires_and_dispose_refuses_late_audio(self):
+        with patch("voice_local.neural_helper_command",return_value=self.fixture_command()):
+            backend=voice.VoiceBackend(idle_seconds=.15)
+            try:
+                pid=backend.probe()["worker_pid"]
+                until=time.monotonic()+4
+                while backend.neural_pid is not None and time.monotonic()<until:
+                    time.sleep(.025)
+                self.assertIsNone(backend.neural_pid)
+                self.assertNotEqual(backend.probe()["worker_pid"],pid)
+            finally:backend.dispose()
             with self.assertRaises(voice.VoiceCancelled):backend.recognize()
-        p.terminate.assert_called_once()
-        spawn.assert_called_once()
+
+    def test_worker_lazily_caches_models_and_resets_vad(self):
+        import voice_neural_worker as worker
+        with patch.object(worker,"asr_model",return_value=Mock()) as asr, \
+             patch.object(worker,"tts_model",return_value=Mock()) as tts, \
+             patch.object(worker,"vad_model",return_value=Mock()) as vad:
+            runtime=worker.Runtime(None)
+            self.assertEqual(runtime.loads,{"asr":0,"tts":0,"vad":0})
+            a=runtime.asr();self.assertIs(runtime.asr(),a)
+            t=runtime.tts();self.assertIs(runtime.tts(),t)
+            v=runtime.vad();self.assertIs(runtime.vad(),v)
+            runtime.reset_audio()
+            self.assertEqual(v.reset.call_count,3)
+            self.assertEqual(runtime.loads,{"asr":1,"tts":1,"vad":1})
+            asr.assert_called_once()
+            tts.assert_called_once()
+            vad.assert_called_once()
+
+    def test_first_sentence_begins_before_second_synthesis_without_opening_input(self):
+        import voice_neural_worker as worker
+        fake=MagicMock()
+        fake.PortAudioError=RuntimeError
+        audio=Mock();audio.reshape.return_value=audio
+        events=[]
+        def synth(root,text,runtime):
+            events.append(("synth",text))
+            return audio,24000
+        stream=fake.OutputStream.return_value.__enter__.return_value
+        stream.write.side_effect=lambda _:events.append(("play",None))
+        with patch.dict(sys.modules,{"sounddevice":fake}), \
+             patch.object(worker,"synthesize",side_effect=synth), \
+             patch.object(worker,"resample",return_value=audio):
+            worker.speak(None,"第一句。第二句。",Mock())
+        self.assertEqual(events,[("synth","第一句。"),("play",None),("synth","第二句。"),("play",None)])
+        fake.InputStream.assert_not_called()
+        fake.OutputStream.assert_called_once()
+        self.assertTrue(all(len(c)<=100 for c in worker.speech_chunks("字"*260+"。")))
 
     def test_missing_or_stale_marker_disables_neural(self):
         with tempfile.TemporaryDirectory() as d:

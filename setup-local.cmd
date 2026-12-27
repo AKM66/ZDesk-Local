@@ -6,15 +6,17 @@ set "OLLAMA_MODELS=%CD%\models"
 set "CUDA_VISIBLE_DEVICES=-1"
 set "OLLAMA_VULKAN=1"
 set "OLLAMA_NO_CLOUD=1"
-set "OLLAMA_KEEP_ALIVE=10m"
+set "OLLAMA_KEEP_ALIVE=20m"
 set "OLLAMA_MAX_LOADED_MODELS=1"
 set "OLLAMA_NUM_PARALLEL=1"
 echo ZDesk one-time local setup - Windows x64
 echo Runtime: Ollama v0.40.26; model: qwen2.5vl:3b.
 echo Fresh setup downloads about 5 GB from official sources and needs extra disk space.
 echo After setup, inference and screen recognition use only this computer.
-if exist "ollama\ollama.exe" (
-    curl.exe --noproxy "*" -fsS http://127.0.0.1:11435/api/tags 2>nul | findstr /L /C:"qwen2.5vl:3b" >nul && goto ready
+curl.exe --noproxy "*" -fsS --max-time 3 http://127.0.0.1:11435/api/tags >nul 2>nul
+if not errorlevel 1 (
+    powershell.exe -NoLogo -NoProfile -NonInteractive -File "%CD%\runtime-owner.ps1" -Mode Listener || goto conflict
+    powershell.exe -NoLogo -NoProfile -NonInteractive -File "%CD%\runtime-owner.ps1" -Mode Ready && goto ready
 )
 choice /C YN /N /M "Proceed with setup and required downloads? [Y/N] "
 if errorlevel 2 exit /b 0
@@ -45,20 +47,25 @@ ren "ollama-staging" "ollama" || goto fail
 curl.exe --noproxy "*" -fsS http://127.0.0.1:11435/api/tags >nul 2>nul && goto existing
 start "ZDesk local Ollama" /min "ollama\ollama.exe" serve
 curl.exe --noproxy "*" -fsS --retry 20 --retry-connrefused --retry-delay 1 http://127.0.0.1:11435/api/tags >nul || goto fail
-curl.exe --noproxy "*" -fsS http://127.0.0.1:11435/api/tags 2>nul | findstr /L /C:"qwen2.5vl:3b" >nul && goto ready
+powershell.exe -NoLogo -NoProfile -NonInteractive -File "%CD%\runtime-owner.ps1" -Mode Listener || goto conflict
+:pull
+powershell.exe -NoLogo -NoProfile -NonInteractive -File "%CD%\runtime-owner.ps1" -Mode Ready && goto ready
 echo Downloading the local model; this can take a while...
 "ollama\ollama.exe" pull qwen2.5vl:3b || goto fail
-curl.exe --noproxy "*" -fsS http://127.0.0.1:11435/api/tags 2>nul | findstr /L /C:"qwen2.5vl:3b" >nul || goto fail
+powershell.exe -NoLogo -NoProfile -NonInteractive -File "%CD%\runtime-owner.ps1" -Mode Ready || goto fail
 goto ready
 :existing
-curl.exe --noproxy "*" -fsS http://127.0.0.1:11435/api/tags 2>nul | findstr /L /C:"qwen2.5vl:3b" >nul && goto ready
-echo Port 11435 is already used by an Ollama instance without the required model.
-echo Close that instance before setup so the model is saved in this folder.
+powershell.exe -NoLogo -NoProfile -NonInteractive -File "%CD%\runtime-owner.ps1" -Mode Listener || goto conflict
+goto pull
+:conflict
+echo Port 11435 belongs to another installation or cannot be verified.
+echo ZDesk did not borrow or stop that service. Use an independent Windows environment for initial setup.
 goto fail
 :badhash
 echo Archive checksum mismatch. Do not use this archive. Obtain a verified archive and retry.
 goto fail
 :ready
+powershell.exe -NoLogo -NoProfile -NonInteractive -File "%CD%\runtime-owner.ps1" -Mode Ready || goto fail
 echo Setup complete. Double-click start-agent.cmd to use ZDesk.
 pause
 exit /b 0

@@ -1,4 +1,7 @@
-"""Isolated, offline speech worker: one JSON request, one JSON response.
+"""Isolated, offline speech worker: newline JSON requests and responses.
+
+Persistent mode caches only model instances, never microphone data or transcripts.
+One-shot mode remains for setup validation. The worker exits when its parent dies.
 
 Audio remains in RAM. Recognize opens a microphone only for its bounded turn;
 speak has no input stream. The caller can terminate this entire process at once.
@@ -6,7 +9,10 @@ The selftest operation uses synthesized speech, never an audio device.
 """
 import argparse
 import json
+import os
+import re
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -25,7 +31,7 @@ def asr_model(root):
         language="auto",use_itn=True,num_threads=2,provider="cpu",debug=False)
 
 
-def tts_model(root):
+def tts_model(root,num_threads=2):
     import sherpa_onnx as so
     path=root/TTS_NAME
     config=so.OfflineTtsConfig(
@@ -35,7 +41,7 @@ def tts_model(root):
                 tokens=str(path/"tokens.txt"),data_dir=str(path/"espeak-ng-data"),
                 dict_dir=str(path/"dict"),
                 lexicon=",".join(str(path/x) for x in ("lexicon-us-en.txt","lexicon-zh.txt"))),
-            num_threads=2,debug=False,provider="cpu"),
+            num_threads=num_threads,debug=False,provider="cpu"),
         rule_fsts=",".join(str(path/x) for x in ("date-zh.fst","number-zh.fst","phone-zh.fst")),
         max_num_sentences=1)
     if not config.validate():
@@ -52,6 +58,35 @@ def vad_model(root):
             window_size=WINDOW,max_speech_duration=12),
         sample_rate=RATE,num_threads=1,provider="cpu",debug=False)
     return so.VoiceActivityDetector(config,buffer_size_in_seconds=25)
+
+
+class Runtime:
+    """Create each model only on first use; all inference remains serial."""
+    def __init__(self,root):
+        self.root=root
+        self._asr=None
+        self._tts=None
+        self._vad=None
+        self.loads={"asr":0,"tts":0,"vad":0}
+
+    def asr(self):
+        if self._asr is None:
+            self._asr=asr_model(self.root);self.loads["asr"]+=1
+        return self._asr
+
+    def tts(self):
+        if self._tts is None:
+            self._tts=tts_model(self.root);self.loads["tts"]+=1
+        return self._tts
+
+    def vad(self):
+        if self._vad is None:
+            self._vad=vad_model(self.root);self.loads["vad"]+=1
+        self._vad.reset()
+        return self._vad
+
+    def reset_audio(self):
+        if self._vad is not None:self._vad.reset()
 
 
 def resample(samples,source_rate,target_rate=RATE,output_count=None):
@@ -77,44 +112,47 @@ def transcribe(model,samples):
     return str(stream.result.text).strip()
 
 
-def capture_once(root):
+def capture_once(root,runtime=None):
     import sounddevice as sd
     import numpy as np
-    vad=vad_model(root)  # Be ready before the microphone starts.
-    recognizer=asr_model(root)
+    runtime=runtime or Runtime(root)
+    vad=runtime.vad()  # Be ready before the microphone starts.
+    recognizer=runtime.asr()
     try:
-        sd.check_input_settings(channels=1,dtype="float32",samplerate=RATE)
-        device_rate=RATE
-    except sd.PortAudioError:
-        # Some Windows devices expose only their native shared-mode rate.
-        device_rate=int(sd.query_devices(kind="input")["default_samplerate"])
-        sd.check_input_settings(channels=1,dtype="float32",samplerate=device_rate)
-    count=max(1,round(WINDOW*device_rate/RATE))
-    audio=None
-    with sd.InputStream(samplerate=device_rate,channels=1,dtype="float32",blocksize=count) as stream:
-        start=time.monotonic()
-        # Stop on the first VAD speech segment or a bounded timeout.
-        while time.monotonic()-start<17:
-            block,overflow=stream.read(count)
-            # A dropped block is not valid evidence of a complete command.
-            if overflow:
-                raise RuntimeError("microphone audio overflow")
-            vad.accept_waveform(resample(block,device_rate,output_count=WINDOW))
-            if not vad.empty():
-                audio=np.asarray(vad.front.samples,dtype=np.float32).copy()
-                vad.pop()
-                break
-            if time.monotonic()-start>12 and not vad.is_speech_detected():
-                return ""
-        # If time ran out mid-utterance, don't return a partial command.
-    return "" if audio is None else transcribe(recognizer,audio)
+        try:
+            sd.check_input_settings(channels=1,dtype="float32",samplerate=RATE)
+            device_rate=RATE
+        except sd.PortAudioError:
+            device_rate=int(sd.query_devices(kind="input")["default_samplerate"])
+            sd.check_input_settings(channels=1,dtype="float32",samplerate=device_rate)
+        count=max(1,round(WINDOW*device_rate/RATE))
+        audio=None
+        with sd.InputStream(samplerate=device_rate,channels=1,dtype="float32",blocksize=count) as stream:
+            start=time.monotonic()
+            # Stop on the first VAD speech segment or a bounded timeout.
+            while time.monotonic()-start<17:
+                block,overflow=stream.read(count)
+                if overflow:
+                    raise RuntimeError("microphone audio overflow")
+                vad.accept_waveform(resample(block,device_rate,output_count=WINDOW))
+                if not vad.empty():
+                    audio=np.asarray(vad.front.samples,dtype=np.float32).copy()
+                    vad.pop()
+                    break
+                if time.monotonic()-start>12 and not vad.is_speech_detected():
+                    return ""
+            # If time ran out mid-utterance, don't return a partial command.
+        return "" if audio is None else transcribe(recognizer,audio)
+    finally:
+        # Drop all VAD buffers before the next turn, including an exception.
+        runtime.reset_audio()
 
 
-def synthesize(root,text):
+def synthesize(root,text,runtime=None):
     import numpy as np
     if not isinstance(text,str) or not text.strip() or len(text)>850:
         raise ValueError("invalid speech text")
-    model=tts_model(root)
+    model=(runtime or Runtime(root)).tts()
     result=model.generate(text,sid=SPEAKER_ID,speed=1.04)
     samples=np.asarray(result.samples,dtype=np.float32)
     if not samples.size or not np.all(np.isfinite(samples)):
@@ -122,31 +160,56 @@ def synthesize(root,text):
     return samples,int(result.sample_rate)
 
 
-def speak(root,text):
+def speech_chunks(text,max_chars=100):
+    """Speak the first natural sentence promptly, bound longer clauses."""
+    if not isinstance(text,str) or not text.strip() or len(text)>850:
+        raise ValueError("invalid speech text")
+    chunks=[]
+    # Preserve punctuation and do not split decimal points.
+    for sentence in re.split(r"(?<=[。！？!?；;\n])|(?<=\.)\s+",text):
+        sentence=sentence.strip()
+        while len(sentence)>max_chars:
+            boundary=max(sentence.rfind(p,0,max_chars+1) for p in "，,、：: ")
+            cut=boundary+1 if boundary>=max_chars//2 else max_chars
+            chunks.append(sentence[:cut].strip())
+            sentence=sentence[cut:].strip()
+        if sentence:chunks.append(sentence)
+    return chunks
+
+
+def speak(root,text,runtime=None):
     import sounddevice as sd
-    samples,rate=synthesize(root,text)
+    runtime=runtime or Runtime(root)
+    parts=speech_chunks(text)
+    samples,source_rate=synthesize(root,parts[0],runtime)
+    rate=source_rate
     # Some Windows output devices expose 48/44.1 kHz only; adapt in memory
     # rather than changing the device or the system audio settings.
     try:
         sd.check_output_settings(channels=1,dtype="float32",samplerate=rate)
     except sd.PortAudioError:
-        native=int(sd.query_devices(kind="output")["default_samplerate"])
-        sd.check_output_settings(channels=1,dtype="float32",samplerate=native)
-        samples=resample(samples,rate,native)
-        rate=native
-    # The caller still owns the turn, so no input stream can open while playing.
-    sd.play(samples,samplerate=rate,blocking=True)
+        rate=int(sd.query_devices(kind="output")["default_samplerate"])
+        sd.check_output_settings(channels=1,dtype="float32",samplerate=rate)
+    # Playback can start after the first short sentence, not the full answer.
+    # Subsequent synthesis stays serial with one output stream (brief pauses
+    # may occur between sentences), and no input/microphone stream is open.
+    with sd.OutputStream(samplerate=rate,channels=1,dtype="float32") as stream:
+        stream.write(resample(samples,source_rate,rate).reshape(-1,1))
+        for part in parts[1:]:
+            audio,src=synthesize(root,part,runtime)
+            stream.write(resample(audio,src,rate).reshape(-1,1))
 
 
-def selftest(root):
+def selftest(root,runtime=None):
     """Kokoro -> in-memory VAD -> SenseVoice. No recording or playback."""
     import numpy as np
+    runtime=runtime or Runtime(root)
     started=time.perf_counter()
     expected="你好，请打开计算器。"
-    samples,sample_rate=synthesize(root,expected)
+    samples,sample_rate=synthesize(root,expected,runtime)
     synth_seconds=time.perf_counter()-started
     x=resample(samples,sample_rate)
-    vad=vad_model(root)
+    vad=runtime.vad()
     # Supply leading and trailing silence so the same VAD processing finalizes.
     padded=np.concatenate((np.zeros(RATE//2,np.float32),x,np.zeros(RATE,np.float32)))
     for i in range(0,len(padded),WINDOW):
@@ -159,10 +222,11 @@ def selftest(root):
     while not vad.empty():
         segments.append(np.asarray(vad.front.samples,dtype=np.float32).copy())
         vad.pop()
+    runtime.reset_audio()
     if not segments:
         raise RuntimeError("VAD failed to identify synthetic speech")
     t=time.perf_counter()
-    model=asr_model(root)
+    model=runtime.asr()
     transcript="".join(transcribe(model,audio) for audio in segments)
     return {"expected":expected,"text":transcript,"speech_segments":len(segments),
             "samples":len(samples),"sample_rate":sample_rate,
@@ -171,33 +235,103 @@ def selftest(root):
             "confidence":None}
 
 
-def main():
-    parser=argparse.ArgumentParser()
-    parser.add_argument("--runtime-root",type=Path,required=True)
-    root=parser.parse_args().runtime_root.resolve()
-    out={"ok":False,"backend":"neural"}
+MAX_REQUEST=16384
+
+def dispatch(runtime,request):
+    out={"ok":False,"backend":"neural","worker_pid":os.getpid()}
     try:
-        request=json.loads(sys.stdin.buffer.read(16384).decode("utf-8"))
+        if not isinstance(request,dict):raise ValueError("invalid request")
+        if "id" in request:
+            request_id=request["id"]
+            if type(request_id) is not int or request_id<1:raise ValueError("invalid request id")
+            out["id"]=request_id
         kind=request.get("kind")
         if kind=="recognize":
-            out.update(text=capture_once(root),confidence=None,grammar="neural")
+            out.update(text=capture_once(runtime.root,runtime),confidence=None,grammar="neural")
         elif kind=="speak":
-            speak(root,request.get("text",""))
+            speak(runtime.root,request.get("text",""),runtime)
         elif kind=="probe":
             import sherpa_onnx
             import sounddevice
-            # Verify model loading without opening any audio device.
-            a=asr_model(root);v=vad_model(root);t=tts_model(root)
+            runtime.asr();runtime.vad();runtime.tts()
             out.update(recognizer="SenseVoice",voice="Kokoro zf_001",offline=True)
         elif kind=="selftest":
-            out.update(selftest(root))
+            out.update(selftest(runtime.root,runtime))
         else:
             raise ValueError("unknown operation")
         out["ok"]=True
     except Exception as exc:
+        runtime.reset_audio()
         out["error"]=str(exc)[:300]
-    sys.stdout.buffer.write((json.dumps(out,ensure_ascii=False)+"\n").encode("utf-8"))
-    sys.stdout.flush()
+    out["model_loads"]=dict(runtime.loads)
+    return out
+
+
+def send(result):
+    sys.stdout.buffer.write((json.dumps(result,ensure_ascii=False)+"\n").encode("utf-8"))
+    sys.stdout.buffer.flush()
+
+
+def watch_parent(pid):
+    """Install watchdog before accepting any audio request.
+
+    A Windows venv can have an extra redirector process. Watch both the
+    actual GUI parent and our immediate process parent, so killing the
+    redirector cannot leave a microphone or speaker stream orphaned.
+    """
+    if os.name=="nt":
+        import ctypes
+        from ctypes import wintypes as wt
+        kernel=ctypes.WinDLL("kernel32",use_last_error=True)
+        kernel.OpenProcess.argtypes=(wt.DWORD,wt.BOOL,wt.DWORD)
+        kernel.OpenProcess.restype=wt.HANDLE
+        kernel.WaitForMultipleObjects.argtypes=(wt.DWORD,ctypes.POINTER(wt.HANDLE),wt.BOOL,wt.DWORD)
+        kernel.WaitForMultipleObjects.restype=wt.DWORD
+        parents=tuple({pid,os.getppid()})
+        opened=[kernel.OpenProcess(0x00100000,False,p) for p in parents]
+        if not all(opened):os._exit(1)
+        handles=(wt.HANDLE*len(opened))(*opened)
+        def wait():
+            kernel.WaitForMultipleObjects(len(opened),handles,False,0xFFFFFFFF)
+            os._exit(0)
+    else:
+        def wait():
+            while os.getppid()==pid:time.sleep(.2)
+            os._exit(0)
+    threading.Thread(target=wait,daemon=True).start()
+
+
+def main():
+    parser=argparse.ArgumentParser()
+    parser.add_argument("--runtime-root",type=Path,required=True)
+    parser.add_argument("--persistent",action="store_true")
+    parser.add_argument("--parent-pid",type=int)
+    args=parser.parse_args()
+    runtime=Runtime(args.runtime_root.resolve())
+    if not args.persistent:
+        try:
+            raw=sys.stdin.buffer.read(MAX_REQUEST+1)
+            if len(raw)>MAX_REQUEST:raise ValueError("request too large")
+            send(dispatch(runtime,json.loads(raw.decode("utf-8"))))
+        except Exception as exc:send({"ok":False,"backend":"neural","error":str(exc)[:300]})
+        return
+    if not args.parent_pid or args.parent_pid<1:raise ValueError("parent-pid required")
+    watch_parent(args.parent_pid)
+    send({"event":"ready","ok":True,"worker_pid":os.getpid(),"model_loads":dict(runtime.loads)})
+    while True:
+        raw=sys.stdin.buffer.readline(MAX_REQUEST+1)
+        if not raw:break
+        if len(raw)>MAX_REQUEST or not raw.endswith(b"\n"):
+            # Cannot safely resynchronize a malformed frame; let GUI restart.
+            break
+        try:
+            request=json.loads(raw.decode("utf-8"))
+            if not isinstance(request,dict) or type(request.get("id")) is not int:
+                raise ValueError("missing request id")
+        except (ValueError,UnicodeError,TypeError):
+            break
+        send(dispatch(runtime,request))
+        del request,raw
 
 
 if __name__=="__main__":

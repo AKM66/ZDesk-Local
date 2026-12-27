@@ -66,6 +66,8 @@ def probe(hwnd, cropped_image=None):
         raise RuntimeError("Windows 本地识屏结果非法")
     return data
 
+class StaleControl(RuntimeError):pass
+
 def invoke_native(hwnd,evidence):
     """Dispatch only a re-resolved, visible, same-window InvokePattern. Never retry uncertain dispatch."""
     if evidence.get("source")!="uia" or not evidence.get("invokable") or not evidence.get("runtime_id"):
@@ -79,7 +81,7 @@ def invoke_native(hwnd,evidence):
     if not result.get("ok"):
         detail=str(result.get("error","控件不可用"))[:180]
         if result.get("dispatched"):raise RuntimeError("UIA 调用可能已发出，未重复执行："+detail)
-        raise RuntimeError("稳定控件验证未通过："+detail)
+        raise StaleControl("稳定控件验证未通过："+detail)
     return True
 
 def canonical(s):
@@ -148,7 +150,9 @@ def make_targets(data, box):
                     entry["runtime_id"]=runtime
                 entry["invokable"]=bool(obj.get("invokable",False))
                 entry["automation_id"]=str(obj.get("automation_id",""))[:80]
-                if entry["focused"] and entry["editable"]:entry["value"]=str(obj.get("value",""))[:300]
+                if entry["focused"] and entry["editable"]:
+                    entry["value"]=str(obj.get("value",""))[:300]
+                    entry["value_known"]=bool(obj.get("value_known",False))
             all_items.append(entry)
             if len(all_items)>=MAX_TARGETS:break
         if len(all_items)>=MAX_TARGETS:break
@@ -220,6 +224,47 @@ def inspect_frame(hwnd, image, box, only_uia=False, deep=False):
         return make_targets(data,box), list(data.get("errors") or []), time.perf_counter()-st
     except Exception as e:
         return [],["本地识屏不可用："+str(e)],time.perf_counter()-st
+
+def merge_targets(seed,extra):
+    """Merge new observations with stable local IDs; deduplicate same-source geometry."""
+    merged=[dict(t) for t in seed]
+    for item in extra:
+        duplicate=next((i for i,t in enumerate(merged) if t["source"]==item["source"] and canonical(t["text"])==canonical(item["text"]) and rect_close(t["rect"],item["rect"])),None)
+        if duplicate is None:merged.append(dict(item))
+        elif item["source"]=="ocr" and item["role"]=="region" and merged[duplicate]["role"]=="line":
+            # A localized region is better click evidence than a whole OCR line.
+            merged[duplicate]=dict(item)
+        if len(merged)>=MAX_TARGETS:break
+    return [dict(t,id=("U" if t["source"]=="uia" else "O")+str(i+1)) for i,t in enumerate(merged)]
+
+def augment_regions(image,box,seed):
+    start=time.perf_counter()
+    try:
+        extra=make_targets({"ocr":region_ocr(image.crop(box))},box)
+        return merge_targets(seed,extra),[],time.perf_counter()-start
+    except Exception as exc:return seed,["局部 OCR 未完成："+str(exc)[:120]],time.perf_counter()-start
+
+def inspect_for_action(hwnd,image,box,goal,history=(),step=None,cancelled=lambda:False):
+    """Escalate UIA -> full OCR -> local crop OCR. Never repeat the full UIA scan."""
+    timings={}
+    targets,errors,seconds=inspect_frame(hwnd,image,box,only_uia=True)
+    timings["控件"]=seconds
+    result=({"action":"type","text":step["text"],"reason":"明确的文字输入"} if step and step["kind"]=="type" else exact_plan(goal,targets,history))
+    source="Windows UIA"
+    if result is not None or cancelled():return targets,errors,timings,result,source
+    ocr,errs,seconds=inspect_frame(0,image,box,deep=False)
+    timings["全窗OCR"]=seconds
+    targets=merge_targets(targets,ocr);errors+=errs
+    result=exact_plan(goal,targets,history)
+    source="Windows UIA/OCR"
+    if result is not None or cancelled():return targets,errors,timings,result,source
+    # Small named controls may need crop enlargement. More complex workflows
+    # can plan from the observed tree first and request regions only if needed.
+    if single_control_goal(goal) or not targets:
+        targets,errs,seconds=augment_regions(image,box,targets)
+        timings["局部OCR"]=seconds;errors+=errs
+        result=exact_plan(goal,targets,history)
+    return targets,errors,timings,result,source
 
 def exact_click(goal, targets, history=()):
     """A literal one-click goal can bypass the model only for one unique match."""
@@ -356,6 +401,11 @@ def evidence_answer(question, targets):
 def focused_edit(targets):
     return any(t["source"]=="uia" and t.get("editable",t["role"]=="Edit") and t["focused"] for t in targets)
 
+
+def focused_empty_edit(targets):
+    """Confirmed blank field, not simply a provider that does not expose ValuePattern."""
+    return any(t.get("source")=="uia" and t.get("editable") and t.get("focused")
+               and t.get("value_known") and not t.get("value","").strip() for t in targets)
 
 def vision_image(image, box, limit=896):
     crop=image.crop(box)
