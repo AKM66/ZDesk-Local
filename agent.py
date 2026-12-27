@@ -989,6 +989,11 @@ class App:
 KEYS.update({"escape":27,"return":13,"pageup":33,"pagedown":34})
 
 if __name__=="__main__":
-    root=tk.Tk()
-    app=App(root)
-    root.mainloop()
+    from tray_local import acquire_instance,release_instance
+    instance=acquire_instance()
+    if instance:
+        try:
+            root=tk.Tk()
+            app=App(root)
+            root.mainloop()
+        finally:release_instance(instance)

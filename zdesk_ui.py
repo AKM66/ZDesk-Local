@@ -7,6 +7,7 @@ import tkinter as tk
 from tkinter import ttk
 from PIL import Image, ImageDraw, ImageTk
 import model_local
+from tray_local import TrayIcon
 
 BG="#19222f"
 FIELD="#273442"
@@ -53,6 +54,8 @@ class Overlay:
         self.tip_timer=None
         self.busy=False
         self.shortcut=False
+        self.tray_ready=False
+        self.user_hidden=False
         self.drag=None
         self.reply=""
         self.hud_visible=False
@@ -85,6 +88,7 @@ class Overlay:
         self.make_history()
         self.make_details()
         self.hotkey=GlobalHotkey()
+        self.tray=TrayIcon()
         root.after(100,self.poll_hotkey)
         root.bind("<Escape>",self.escape)
         root.protocol("WM_DELETE_WINDOW",self.close)
@@ -198,7 +202,7 @@ class Overlay:
         name.pack(side="left")
         tk.Label(r,text="● 本地",font=self.font(9),fg="#9dd6c4",bg=BG).pack(side="left",padx=self.px(9))
         self.close_btn=self.button(r,"×",self.close);self.close_btn._hint="退出 ZDesk";self.close_btn.pack(side="right")
-        self.hide_btn=self.button(r,"—",self.hide);self.hide_btn._hint="隐藏浮窗";self.hide_btn.pack(side="right")
+        self.hide_btn=self.button(r,"—",self.hide);self.hide_btn._hint="隐藏到系统托盘";self.hide_btn.pack(side="right")
         self.more_btn=self.button(r,"详情",lambda:self.toggle("details"));self.more_btn._hint="识屏与操作详情";self.more_btn.pack(side="right")
         self.history_btn=self.button(r,"对话",lambda:self.toggle("history"));self.history_btn._hint="对话记录";self.history_btn.pack(side="right")
         self.model_btn=self.button(r,"切换本地模型",self.model_settings,icon="model");self.model_btn.pack(side="right")
@@ -453,24 +457,40 @@ class Overlay:
                 kind,val=self.hotkey.events.get_nowait()
                 if kind=="registered":
                     self.shortcut=val
-                    self.hint.config(text="Ctrl+Shift+Space" if val else "Enter 发送")
-                    if not val:self.hide_btn._hint="收起面板"
+                    self.hint.config(text="Ctrl+Shift+Space" if val else "托盘恢复")
                 elif kind=="toggle":
                     if self.busy or self.voice_state!="off":self.app.finish("已通过快捷键停止。")
-                    elif self.root.state()=="withdrawn":self.reveal()
+                    elif self.user_hidden or self.root.state()=="withdrawn":self.reveal()
                     else:self.hide()
+        except queue.Empty:pass
+        try:
+            while True:
+                kind,val=self.tray.events.get_nowait()
+                if kind=="tray_ready":
+                    self.tray_ready=val
+                    if not val and self.user_hidden:self.reveal()
+                elif kind=="reveal":
+                    if self.busy:self.app.finish("已停止。")
+                    self.reveal()
+                elif kind=="quit":
+                    self.close();return
         except queue.Empty:pass
         self.root.after(100,self.poll_hotkey)
     def reveal(self):
+        self.user_hidden=False
         self.root.deiconify();self.root.lift()
         self.root.update_idletasks()
         hwnd=USER.GetAncestor(self.root.winfo_id(),2)
         if hwnd:USER.SetForegroundWindow(hwnd)
         self.app.goal.focus_force()
     def hide(self):
-        if self.busy or self.voice_state!="off":self.app.finish("已停止。");return
-        if self.shortcut:self.root.withdraw()
-        else:self.set_mode("compact")
+        if not self.tray_ready and not self.shortcut:
+            self.app.log("系统托盘尚不可用，保留浮窗以便恢复。")
+            return
+        if self.busy or self.voice_state!="off":self.app.finish("已停止。")
+        self.hide_tip()
+        self.user_hidden=True
+        self.root.withdraw()
     def escape(self,event=None):
         if self.busy or self.voice_state!="off":self.app.finish("已通过 Esc 停止。")
         elif self.mode!="compact":self.set_mode("compact")
@@ -481,8 +501,10 @@ class Overlay:
         self.app.stop_voice(quiet=True)
         self.hide_tip()
         self.hotkey.close()
+        self.tray.close()
         self.hide_hud()
         self.root.destroy()
+
     def prepare_hud(self):
         if self.hud is not None:return self.hud_ok
         h=tk.Toplevel(self.root);h.withdraw();h.overrideredirect(True);h.attributes("-topmost",True)

@@ -20,7 +20,7 @@ if exist "ZDesk.exe" (
  start "" ZDesk.exe
 ) else if exist "agent.py" (
  python -B -c "import tkinter; from PIL import ImageGrab" || goto pythonfail
- python -B agent.py
+ python -B -c "import pathlib,subprocess,sys; p=pathlib.Path(sys.executable).with_name('pythonw.exe'); subprocess.Popen([str(p if p.is_file() else pathlib.Path(sys.executable)),'-B','agent.py'],creationflags=subprocess.CREATE_NO_WINDOW)" || goto fail
 ) else goto fail
 exit /b
 :missing
