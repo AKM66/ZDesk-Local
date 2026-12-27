@@ -2,6 +2,60 @@
 [Console]::InputEncoding = [Text.UTF8Encoding]::new($false)
 [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
 $req = [Console]::In.ReadToEnd() | ConvertFrom-Json
+if ($req.invoke) {
+    $answer=[ordered]@{ok=$false; error='UIA target unavailable'; dispatched=$false}
+    try {
+        Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes, WindowsBase
+        Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+public static class ZDeskForeground {
+    [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+}
+"@
+        $hwnd=[IntPtr][long]$req.hwnd
+        if ([ZDeskForeground]::GetForegroundWindow() -ne $hwnd) { throw 'Foreground window changed' }
+        $root=[Windows.Automation.AutomationElement]::FromHandle($hwnd)
+        if ($null -eq $root) { throw 'Target window is unavailable' }
+        $want=$req.invoke
+        $rid=(@($want.runtime_id) -join ',')
+        if (-not $rid) { throw 'No stable UIA runtime ID' }
+        $walker=[Windows.Automation.TreeWalker]::ControlViewWalker
+        $queue=[Collections.Generic.Queue[object]]::new();$queue.Enqueue($root)
+        $clock=[Diagnostics.Stopwatch]::StartNew()
+        $seen=0; $match=$null
+        while($queue.Count -gt 0 -and $seen -lt 650 -and $clock.ElapsedMilliseconds -lt 2200){
+            $e=$queue.Dequeue();$seen++
+            try {
+                if ((@($e.GetRuntimeId()) -join ',') -eq $rid) { $match=$e; break }
+                $child=$walker.GetFirstChild($e);$siblings=0
+                while ($null -ne $child -and $siblings -lt 120 -and $queue.Count -lt 500){
+                    $queue.Enqueue($child);$siblings++;$child=$walker.GetNextSibling($child)
+                }
+            } catch {}
+        }
+        if ($null -eq $match) { throw 'UIA control disappeared or became stale' }
+        $cur=$match.Current
+        if ($cur.IsOffscreen -or $cur.IsPassword -or -not $cur.IsEnabled) { throw 'UIA control is not available' }
+        $name=[string]$cur.Name
+        $name=$name.Substring(0,[Math]::Min(100,$name.Length)).Trim()
+        if ($name -cne [string]$want.text) { throw 'UIA control label changed' }
+        $rect=$cur.BoundingRectangle
+        $old=@($want.rect)
+        if($old.Count -ne 4 -or [Math]::Abs($rect.Left-[double]$old[0]) -gt 12 -or
+            [Math]::Abs($rect.Top-[double]$old[1]) -gt 12 -or [Math]::Abs($rect.Right-[double]$old[2]) -gt 12 -or
+            [Math]::Abs($rect.Bottom-[double]$old[3]) -gt 12) { throw 'UIA control position changed' }
+        $pattern=$null
+        if (-not $match.TryGetCurrentPattern([Windows.Automation.InvokePattern]::Pattern,[ref]$pattern)) {throw 'Control no longer supports native InvokePattern'}
+        if ([ZDeskForeground]::GetForegroundWindow() -ne $hwnd) { throw 'Foreground window changed just before action' }
+        $answer.dispatched=$true
+        $pattern.Invoke()
+        $answer.ok=$true;$answer.error=''
+    } catch { $answer.error=$_.Exception.Message }
+    $answer | ConvertTo-Json -Compress
+    exit
+}
+
 $out = [ordered]@{uia=@(); ocr=@(); errors=@(); ocr_language=''}
 $uia = [Collections.Generic.List[object]]::new()
 $ocr = [Collections.Generic.List[object]]::new()
@@ -45,7 +99,17 @@ try {
                                 elseif ($role -eq 'Edit') { $editable=$true }
                             } catch {}
                         }
-                        $uia.Add([ordered]@{source='uia';text=$name.Substring(0,[Math]::Min(100,$name.Length));role=$role;rect=@([int]$b.Left,[int]$b.Top,[int]$b.Right,[int]$b.Bottom);focused=[bool]$c.HasKeyboardFocus;editable=$editable})
+                        $runtime=@();$invokable=$false;$value='';$automationId=''
+                        try { $runtime=@($e.GetRuntimeId()); $automationId=[string]$c.AutomationId } catch {}
+                        try { $ip=$null;$invokable=$e.TryGetCurrentPattern([Windows.Automation.InvokePattern]::Pattern,[ref]$ip) } catch {}
+                        if ($editable -and $c.HasKeyboardFocus) {
+                            try {
+                                $vp2=$null;$tp=$null
+                                if($e.TryGetCurrentPattern([Windows.Automation.ValuePattern]::Pattern,[ref]$vp2)){ $value=[string]$vp2.Current.Value }
+                                elseif($e.TryGetCurrentPattern([Windows.Automation.TextPattern]::Pattern,[ref]$tp)){ $value=[string]$tp.DocumentRange.GetText(300) }
+                            } catch {}
+                        }
+                        $uia.Add([ordered]@{source='uia';text=$name.Substring(0,[Math]::Min(100,$name.Length));role=$role;rect=@([int]$b.Left,[int]$b.Top,[int]$b.Right,[int]$b.Bottom);focused=[bool]$c.HasKeyboardFocus;editable=$editable;runtime_id=$runtime;invokable=[bool]$invokable;automation_id=$automationId.Substring(0,[Math]::Min(80,$automationId.Length));value=$value.Substring(0,[Math]::Min(300,$value.Length))})
                     }
                 }
                 $child=$walker.GetFirstChild($e)

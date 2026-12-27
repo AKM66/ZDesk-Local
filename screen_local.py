@@ -66,6 +66,22 @@ def probe(hwnd, cropped_image=None):
         raise RuntimeError("Windows 本地识屏结果非法")
     return data
 
+def invoke_native(hwnd,evidence):
+    """Dispatch only a re-resolved, visible, same-window InvokePattern. Never retry uncertain dispatch."""
+    if evidence.get("source")!="uia" or not evidence.get("invokable") or not evidence.get("runtime_id"):
+        raise ValueError("没有稳定的本地 UIA 调用目标")
+    payload={"hwnd":int(hwnd),"invoke":{"runtime_id":evidence["runtime_id"],"text":evidence["text"],"rect":list(evidence["rect"])}}
+    try:
+        proc=subprocess.run(helper_command(),input=json.dumps(payload,ensure_ascii=False),text=True,encoding="utf-8",capture_output=True,timeout=8,creationflags=getattr(subprocess,"CREATE_NO_WINDOW",0))
+        if proc.returncode:raise RuntimeError("UIA 调用结果不明确，未重试")
+        result=json.loads(proc.stdout)
+    except (subprocess.TimeoutExpired,ValueError) as exc:raise RuntimeError("UIA 调用结果不明确，可能已经发出，未重复执行") from exc
+    if not result.get("ok"):
+        detail=str(result.get("error","控件不可用"))[:180]
+        if result.get("dispatched"):raise RuntimeError("UIA 调用可能已发出，未重复执行："+detail)
+        raise RuntimeError("稳定控件验证未通过："+detail)
+    return True
+
 def canonical(s):
     return re.sub(r"[\s\u200b]+", "", str(s or "")).casefold().strip("“”‘’\"'")
 
@@ -125,7 +141,15 @@ def make_targets(data, box):
             if not r: continue
             if any(canonical(label)==canonical(t["text"]) and rect_close(r,t["rect"]) and t["source"]==source for t in all_items):
                 continue
-            all_items.append(dict(source=source,text=label,role=role,rect=r,focused=bool(obj.get("focused",False)),editable=bool(obj.get("editable",role=="Edit"))))
+            entry=dict(source=source,text=label,role=role,rect=r,focused=bool(obj.get("focused",False)),editable=bool(obj.get("editable",role=="Edit")))
+            if source=="uia":
+                runtime=obj.get("runtime_id")
+                if isinstance(runtime,list) and 1<=len(runtime)<=32 and all(type(x)==int for x in runtime):
+                    entry["runtime_id"]=runtime
+                entry["invokable"]=bool(obj.get("invokable",False))
+                entry["automation_id"]=str(obj.get("automation_id",""))[:80]
+                if entry["focused"] and entry["editable"]:entry["value"]=str(obj.get("value",""))[:300]
+            all_items.append(entry)
             if len(all_items)>=MAX_TARGETS:break
         if len(all_items)>=MAX_TARGETS:break
     return [dict(t,id=("U" if t["source"]=="uia" else "O")+str(i+1)) for i,t in enumerate(all_items)]
@@ -271,6 +295,8 @@ def target_payload(goal,targets):
         item={"id":t["id"],"role":t["role"],"label":t["text"][:64],"source":t["source"],
               "center":[(x0+x1)//2,(y0+y1)//2]}
         if t["focused"]:item["focused"]=True
+        if t.get("value"):item["value"]=t["value"][:100]
+        if t.get("automation_id"):item["automation_id"]=t["automation_id"][:40]
         result.append(item)
     return result
 

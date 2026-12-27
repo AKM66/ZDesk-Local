@@ -28,7 +28,7 @@ class VoiceTests(unittest.TestCase):
         self.assertEqual(tasks.safe_window_request("最大化当前窗口"),"maximize")
         self.assertEqual(tasks.direct_request("打开 E:/docs/a.txt")["kind"],"open_path")
     def test_no_audio_recording_file_or_cloud_request(self):
-        with patch("voice_local.subprocess.Popen") as spawn:
+        with patch("voice_local.neural_helper_command",return_value=None), patch("voice_local.subprocess.Popen") as spawn:
             p=spawn.return_value
             p.communicate.return_value=(b'{"ok":true,"text":"hello","confidence":0.9}',b'')
             p.returncode=0

@@ -2,10 +2,11 @@
 import re
 from pathlib import Path
 import task_local as tasks
+import office_local
 from PIL import ImageChops, ImageStat
 
 SEPARATORS=re.compile(r'“[^”]*”|「[^」]*」|‘[^’]*’|"[^"]*"|(?:然后|接着|之后|同时(?=打开|搜索|查看|读取)|另外(?=打开|搜索|查看|读取)|并且|并(?=打开|搜索|查看|读取)|再(?=打开|搜索|查看|读取)|[；;])')
-READ_SUFFIX={".txt",".md",".csv",".json",".log",".ini",".yaml",".yml",".py",".c",".h",".cpp",".html",".xml"}
+READ_SUFFIX=office_local.SUPPORTED_READ
 
 def local_path(value):
     raw=value.strip().strip('“”"')
@@ -117,7 +118,10 @@ def run_read_tool(request, cancelled=lambda:False):
             entries.append(("[目录] " if p.is_dir() else "[文件] ")+p.name[:150])
         return "已读取目录："+str(path)+"\n"+"\n".join(entries or ["（空目录）"])
     if request["kind"]=="read_text":
-        if not path.is_file() or path.suffix.casefold() not in READ_SUFFIX:raise ValueError("仅允许明确指定的文本文件")
+        if not path.is_file() or path.suffix.casefold() not in READ_SUFFIX:raise ValueError("仅允许明确指定的支持文件")
+        if path.suffix.casefold() in {".docx",".xlsx"}:
+            data=office_local.read_data(path)
+            return "已读取文件："+str(path)+"\n"+data["text"][:3000]+("\n…（仅显示前 3000 字符）" if len(data["text"])>3000 else "")
         with path.open("rb") as f:raw=f.read(8193)
         if cancelled():return ""
         if b"\0" in raw:raise ValueError("这是二进制文件，未进行读取")

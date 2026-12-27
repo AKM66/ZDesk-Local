@@ -91,6 +91,7 @@ class Overlay:
         self.tray=TrayIcon()
         root.after(100,self.poll_hotkey)
         root.bind("<Escape>",self.escape)
+        root.bind("<F8>",lambda e:self.app.finish("已通过 F8 停止。") if self.busy or self.voice_state!="off" else None)
         root.protocol("WM_DELETE_WINDOW",self.close)
         root.after(180,app.goal.focus_set)
     def px(self,n):return max(1,round(n*self.scale))
