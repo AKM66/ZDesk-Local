@@ -1,4 +1,5 @@
 """Bounded, dependency-free OOXML/CSV operations. Never run macros or formulas."""
+import file_permissions as permissions
 import csv,io,json,math,re,zipfile
 from pathlib import Path
 import xml.etree.ElementTree as ET
@@ -176,6 +177,9 @@ def write_new(path,data,cancelled=lambda:False):
         with zipfile.ZipFile(buff,"w",zipfile.ZIP_DEFLATED) as z:
             for name,content in parts.items():z.writestr(name,content.encode("utf-8"))
         payload=buff.getvalue()
+    if cancelled():return None
+    approved=permissions.require(p,"create")
+    p=Path(approved.resolved)
     if cancelled():return None
     with p.open("xb") as f:f.write(payload)
     if p.read_bytes()!=payload:raise RuntimeError("文件已创建，但字节校验不匹配")

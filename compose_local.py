@@ -7,6 +7,7 @@ Office write_new performs exclusive creation and verifies the readback.
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
+import file_permissions as permissions
 import os
 import re
 import uuid
@@ -143,7 +144,7 @@ def _new_title(topic,ext=".docx"):
 
 
 def _default_root(root):
-    directory=Path(root) if root is not None else Path.home()/"Documents"/"ZDesk"
+    directory=Path(root) if root is not None else permissions.default_output_root()
     if not directory.is_absolute() or ".." in directory.parts:
         raise ComposeError("默认文档目录无效，请提供本地完整路径。")
     return directory
@@ -344,6 +345,7 @@ def run(plan,generate,progress=lambda _:None,cancelled=lambda:False,sources=()):
         raise ComposeError("本地模型两次未能生成有效文章，未创建文件。")
     content,actual=best
     if cancelled():return None
+    permissions.require(p,"create",create_parent=plan.automatic_path)
     if plan.automatic_path:
         try:p.parent.mkdir(parents=True,exist_ok=True)
         except OSError as exc:raise ComposeError("无法创建默认文档目录，请指定其他本地路径。") from exc

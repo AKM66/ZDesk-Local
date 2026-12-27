@@ -118,6 +118,7 @@ import app_catalog
 import mission_local
 import compose_local
 import input_controls
+import file_permissions as permissions
 try:
     import context_local
 except ImportError:
@@ -502,6 +503,8 @@ class StaleObservation(RuntimeError):pass
 
 class App:
     def __init__(self,root):
+        permissions.enable_runtime()
+        self.file_grant=None
         self.root=root
         self.action=self.target=None
         self.automatic=False
@@ -674,6 +677,7 @@ class App:
         return "break"
     def clear_chat(self):
         if self.chat_busy:return
+        if not messagebox.askyesno("ZDesk 本地数据权限","是否清除安装目录中的 ZDesk 对话、偏好、任务上下文和学习记录？\n实际目录："+str(permissions.STATE)+"\n不会触碰旧 C 盘记录。",icon="warning",default=messagebox.NO,parent=self.root):return
         self.chat_history.clear()
         try:
             memory_local.clear();memory_local.clear_preferences();visual_agent.clear()
@@ -883,6 +887,31 @@ class App:
         self.ui.status_update(value)
     def progress(self,generation,message):
         if generation==self.generation:self.log(message)
+    def approve_file_intents(self,intents):
+        if not intents:return True
+        try:
+            # Confirmation is rendered by Tk, not by model-generated text.
+            # No worker starts, and no directory or output file is made before Yes.
+            if not messagebox.askyesno("ZDesk 文件权限确认",permissions.describe(intents),
+                                      icon="warning",default=messagebox.NO,parent=self.root):
+                self.finish("未获文件写入授权；任务已取消，没有创建或修改目标文件。")
+                return False
+            generation=self.generation
+            self.file_grant=permissions.grant_after_confirmation(intents,lambda:generation==self.generation and self.task_active)
+            self.chat_append("桌助（权限）：已获本次指定路径写入授权。\n","assistant")
+            return True
+        except (OSError,RuntimeError,ValueError) as exc:
+            self.finish("文件权限未获得确认："+str(exc));return False
+    def file_worker(self,target,args,paths=()):
+        try:
+            intents=[permissions.intent(path,"create",create_parent) for path,create_parent in paths if path]
+        except (OSError,RuntimeError,ValueError) as exc:
+            self.finish("无法校验实际保存路径："+str(exc));return
+        if not self.approve_file_intents(intents):return
+        grant=getattr(self,"file_grant",None)
+        def run():
+            with permissions.using(grant):target(*args)
+        threading.Thread(target=run,daemon=True).start()
     def start(self,automatic=False):
         goal=self.goal.get("1.0","end").strip()
         if not goal or len(goal)>2000:
@@ -892,6 +921,8 @@ class App:
             goal=self.resolve_goal(goal)
             if goal is None:return
         self.voice_prepare()
+        if getattr(self,"file_grant",None):self.file_grant.revoke()
+        self.file_grant=None
         self.automatic=automatic
         self.resume_auto=False
         self.visual_goal=visual_agent.request(goal) if automatic else None
@@ -927,7 +958,7 @@ class App:
             except (ValueError,RuntimeError,OSError) as exc:self.finish("任务未开始："+str(exc));return
             if mission:
                 self.log("已编译受限任务计划，默认不使用第三方 AI 额度")
-                threading.Thread(target=self.mission_worker,args=(self.generation,mission),daemon=True).start()
+                self.file_worker(self.mission_worker,(self.generation,mission),[(mission.article.dest,mission.article.automatic_path)] if mission.article else ())
                 return
         if self.visual_goal is not None:
             self.own_hwnd=USER.GetAncestor(self.root.winfo_id(),2)
@@ -958,13 +989,13 @@ class App:
         if adaptive is not None:
             self.automatic=False
             self.log("智能体正在检查授权范围与可用技能")
-            threading.Thread(target=self.adaptive_worker,args=(self.generation,adaptive),daemon=True).start()
+            self.file_worker(self.adaptive_worker,(self.generation,adaptive),[(adaptive.destination,False)] if adaptive.destination else ())
             return
         workplan=workflow_local.compile_request(goal) if automatic else None
         if workplan is not None:
             self.automatic=False
             self.log("已规划本地工作流：读取 / 生成 / 验证")
-            threading.Thread(target=self.workflow_worker,args=(self.generation,workplan),daemon=True).start()
+            self.file_worker(self.workflow_worker,(self.generation,workplan),[(workplan.dest,False)] if workplan.dest else ())
             return
         direct=(app_actions.code_request(goal) or agent_core.tool_request(goal)) if automatic else None
         chain=agent_core.tool_chain(goal) if automatic and self.steps is None else None
@@ -982,14 +1013,14 @@ class App:
         if chain and len(chain)>1:
             self.log("已拆分为 %d 个本地工具步骤…"%len(chain))
             self.automatic=False
-            threading.Thread(target=self.chain_worker,args=(self.generation,chain),daemon=True).start()
+            self.file_worker(self.chain_worker,(self.generation,chain),[(r["path"],False) for r in chain if r.get("kind")=="create_text"])
             return
         if direct:
             # A system tool does not need the screen, focus or the LLM.
             self.log("正在执行本地系统操作…")
             self.automatic=False
             generation=self.generation
-            threading.Thread(target=self.system_worker,args=(generation,direct),daemon=True).start()
+            self.file_worker(self.system_worker,(generation,direct),[(direct["path"],False)] if direct.get("kind")=="create_text" else ())
             return
         if automatic and self.steps is None and re.match(r"^(?:打开|访问|进入|启动|运行|搜索|读取|列出)",tasks.command_text(goal)):
             self.log("正在拆解本地工具任务…")
@@ -1145,6 +1176,10 @@ class App:
             if generation!=self.generation:return
             if chain:
                 self.root.after(0,self.progress,generation,"模型规划完成，正在执行经验证的本地工具")
+                if any(r.get("kind")=="create_text" for r in chain):
+                    # Ask on UI thread with exact actual paths before dispatch,
+                    # never authorize directly from the model worker.
+                    self.root.after(0,self.file_worker,self.chain_worker,(generation,chain),[(r["path"],False) for r in chain if r.get("kind")=="create_text"]);return
                 self.chain_worker(generation,chain)
             else:self.root.after(0,self.system_finished,generation,"未能安全拆解该工具任务。请说出明确的应用名称、网址或本地路径。")
         except Exception as exc:self.root.after(0,self.system_finished,generation,"规划未完成："+str(exc))
@@ -1192,6 +1227,8 @@ class App:
         if USER.GetAsyncKeyState(0x77)&0x8000:self.finish("已通过 F8 停止。")
         else:self.root.after(50,self.check_stop,generation)
     def finish(self,message):
+        if getattr(self,"file_grant",None):self.file_grant.revoke()
+        self.file_grant=None
         user_stop=str(message).startswith(("已停止。","已通过 F8 停止","已通过 Esc 停止","已通过快捷键停止"))
         if user_stop and self.voice_enabled:self.stop_voice(quiet=True)
         if self.chat_busy:
@@ -1562,6 +1599,8 @@ class App:
         if USER.GetForegroundWindow()!=self.target:raise RuntimeError("执行前前台窗口变化，已停止。")
     def perform_current(self,action):
         evidence=action.get("evidence",{})
+        if permissions.gui_write_risk(action,getattr(self,"task",""),getattr(self,"target_title",""),app_actions.window_executable(self.target)):
+            raise permissions.FilePermissionError("此界面动作可能触发文件写入、删除或自动保存，无法核实实际路径；禁止模拟执行。请明确指定本地文件路径，由文件权限对话框确认后使用文件工具。")
         if mission_local.AI_CONTROL.search(evidence.get("text","")) or mission_local.AI_CONTROL.search(action.get("destination_evidence",{}).get("text","")):
             raise RuntimeError("零额度限制：未执行可能触发第三方 AI 的控件。")
         if app_actions.is_browser(self.target) and mission_local.AI_CONTROL.search(getattr(self,"target_title","")):
@@ -1668,7 +1707,10 @@ if __name__=="__main__":
     if instance:
         try:
             root=tk.Tk()
-            app=App(root)
-            root.after(700,lambda:threading.Thread(target=prewarm_model_idle,daemon=True).start())
-            root.mainloop()
+            try:app=App(root)
+            except permissions.FilePermissionError as exc:
+                messagebox.showerror("ZDesk 存储权限",str(exc),parent=root);root.destroy()
+            else:
+                root.after(700,lambda:threading.Thread(target=prewarm_model_idle,daemon=True).start())
+                root.mainloop()
         finally:release_instance(instance)

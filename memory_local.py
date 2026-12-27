@@ -1,7 +1,8 @@
 """Bounded, local conversation continuity; no screen captures, voice audio or file contents."""
+import file_permissions as permissions
 import json, os, re
 from pathlib import Path
-ROOT=Path(os.environ.get("LOCALAPPDATA",str(Path.home()))) / "ZDesk"
+ROOT=permissions.state_root()
 FILE=ROOT / "conversation.json"
 NOTES=ROOT / "preferences.json"
 SENSITIVE=re.compile(r"密码|口令|验证码|密钥|身份证|银行卡|password|api[_ -]?key|access[_ -]?token|secret",re.I)
@@ -34,6 +35,7 @@ def store_turn(user, answer, path=FILE):
     if not user or not answer or SENSITIVE.search(user+" "+answer):return
     path=Path(path)
     data=_load_raw(path)+[{"role":"user","content":user[:2000]},{"role":"assistant","content":answer[:5000]}]
+    permissions.require_internal(path);permissions.require_internal(path.with_suffix(".tmp"))
     path.parent.mkdir(parents=True,exist_ok=True)
     temp=path.with_suffix(".tmp")
     temp.write_text(json.dumps(data[-40:],ensure_ascii=False),encoding="utf-8")
@@ -41,6 +43,7 @@ def store_turn(user, answer, path=FILE):
 
 def clear(path=FILE):
     path=Path(path)
+    permissions.require_internal(path)
     if path.exists():path.unlink()
 
 def preferences(path=NOTES):
@@ -56,7 +59,7 @@ def remember(message,path=NOTES):
     if SENSITIVE.search(note):return "这类敏感信息不会写入长期记忆。"
     data=preferences(path)
     if note not in data:data.append(note)
-    path=Path(path);path.parent.mkdir(parents=True,exist_ok=True)
+    path=Path(path);permissions.require_internal(path);permissions.require_internal(path.with_suffix(".tmp"));path.parent.mkdir(parents=True,exist_ok=True)
     temp=path.with_suffix(".tmp");temp.write_text(json.dumps(data[-24:],ensure_ascii=False),encoding="utf-8");temp.replace(path)
     return "已保存到本地偏好："+note
 

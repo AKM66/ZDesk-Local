@@ -1,6 +1,19 @@
 @echo off
 setlocal
 cd /d "%~dp0"
+powershell.exe -NoLogo -NoProfile -NonInteractive -File "%CD%\runtime-path-guard.ps1"
+if errorlevel 1 (
+ echo ZDesk refused this path to avoid unapproved C drive writes.
+ pause
+ exit /b 1
+)
+if not exist "%CD%\.zdesk-state\tmp" mkdir "%CD%\.zdesk-state\tmp"
+if not exist "%CD%\.zdesk-state\tmp" exit /b 1
+set "TEMP=%CD%\.zdesk-state\tmp"
+set "TMP=%TEMP%"
+set "TMPDIR=%TEMP%"
+set "OLLAMA_TMPDIR=%TEMP%"
+set "PIP_CACHE_DIR=%CD%\.zdesk-state\pip-cache"
 rem Dedicated LOCAL service; never re-use the regular CUDA server.
 set "OLLAMA_HOST=127.0.0.1:11435"
 set "OLLAMA_MODELS=%CD%\models"
@@ -12,7 +25,14 @@ set "OLLAMA_MAX_LOADED_MODELS=1"
 set "OLLAMA_NUM_PARALLEL=1"
 if not exist "ollama\ollama.exe" goto missing
 curl.exe --noproxy "*" -fsS http://127.0.0.1:11435/api/tags >nul 2>nul && goto model
+setlocal
+if not exist "%CD%\.zdesk-state\ollama-home" mkdir "%CD%\.zdesk-state\ollama-home"
+set "HOME=%CD%\.zdesk-state\ollama-home"
+set "USERPROFILE=%HOME%"
+set "LOCALAPPDATA=%HOME%\AppData\Local"
+set "APPDATA=%HOME%\AppData\Roaming"
 start "ZDesk local Ollama" /min "ollama\ollama.exe" serve
+endlocal
 curl.exe --noproxy "*" -fsS --retry 20 --retry-connrefused --retry-delay 1 http://127.0.0.1:11435/api/tags >nul || goto fail
 :model
 powershell.exe -NoLogo -NoProfile -NonInteractive -File "%CD%\runtime-owner.ps1" -Mode Listener || goto conflict

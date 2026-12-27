@@ -2,6 +2,8 @@
 import hashlib,subprocess,sys,tarfile,time,urllib.request
 from pathlib import Path
 import voice_local
+import file_permissions as permissions
+import os
 
 ROOT=Path(__file__).resolve().parent/"voice-runtime"
 BASE="https://github.com/k2-fsa/sherpa-onnx/releases/download"
@@ -20,6 +22,7 @@ def download(group,name,sha):
     if path.exists() and digest(path)==sha:return path
     if path.exists():raise RuntimeError(f"Existing archive hash mismatch: {name}; remove or relocate it manually.")
     temp=ROOT/(name+".part")
+    permissions.require_internal(path);permissions.require_internal(temp)
     for attempt in range(3):
         try:
             print("Downloading:",name,flush=True)
@@ -39,10 +42,12 @@ def main():
     print("The models run locally. No microphone is opened for installation or validation.")
     if input("Install offline voice models? [y/N] ").strip().lower() not in ("y","yes"):
         print("Cancelled. Windows local voice remains available.");return
+    permissions.enable_runtime()
+    permissions.require_internal(ROOT)
     ROOT.mkdir(parents=True,exist_ok=True)
     py=ROOT/"venv"/"Scripts"/"python.exe"
     if not py.exists():subprocess.run([sys.executable,"-m","venv",str(ROOT/"venv")],check=True)
-    subprocess.run([str(py),"-m","pip","install","--isolated","--disable-pip-version-check","--only-binary=:all:","--index-url","https://pypi.org/simple",*PACKAGES],check=True)
+    subprocess.run([str(py),"-m","pip","install","--isolated","--cache-dir",str(permissions.STATE/"pip-cache"),"--disable-pip-version-check","--only-binary=:all:","--index-url","https://pypi.org/simple",*PACKAGES],check=True)
     for group,name,sha in ASSETS:
         path=download(group,name,sha)
         if name.endswith(".tar.bz2"):

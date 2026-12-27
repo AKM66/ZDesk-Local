@@ -1,4 +1,5 @@
 """Bounded local goal-directed screen controller. No shell, network or coordinate replay."""
+import file_permissions as permissions
 import hashlib, json, os, re, tempfile, time
 from pathlib import Path
 from PIL import Image, ImageDraw
@@ -7,7 +8,7 @@ import task_local as tasks
 import status_agent
 import input_controls
 
-ROOT=Path(os.environ.get("LOCALAPPDATA",str(Path.home())))/"ZDesk"
+ROOT=permissions.state_root()
 STORE=ROOT/"visual_skills.json"
 MAX_STEPS=18
 MAX_SECONDS=150
@@ -83,7 +84,7 @@ def remember(app,goal,trace,path=STORE):
     if any(not nav_label(t.get("label","")) or not t.get("changed") for t in trace):return False
     data=_load(Path(path));data.pop(identity(app,goal),None)
     data[identity(app,goal)]=[{ "state":t["state"],"label":nav_label(t["label"]) } for t in trace[:MAX_STEPS]]
-    data=dict(list(data.items())[-24:]);path=Path(path);path.parent.mkdir(parents=True,exist_ok=True)
+    data=dict(list(data.items())[-24:]);path=Path(path);permissions.require_internal(path);path.parent.mkdir(parents=True,exist_ok=True)
     with tempfile.NamedTemporaryFile("w",encoding="utf-8",dir=path.parent,delete=False) as tmp:
         name=tmp.name;json.dump(data,tmp,ensure_ascii=False)
     try:os.replace(name,path)
@@ -92,7 +93,7 @@ def remember(app,goal,trace,path=STORE):
     return True
 
 def clear(path=STORE):
-    try:Path(path).unlink()
+    try:permissions.require_internal(path);Path(path).unlink()
     except FileNotFoundError:pass
 
 def visible(targets,goal):

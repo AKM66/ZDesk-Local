@@ -12,3 +12,7 @@ model-profile.json
 model-benchmark.json
 
 voice-runtime/
+
+.zdesk-state/
+ZDesk-outputs/
+.zdesk-permission-test/

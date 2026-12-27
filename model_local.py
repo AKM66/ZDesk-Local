@@ -1,4 +1,5 @@
 """Local-only, explicitly tested model profiles. No network downloads on startup."""
+import file_permissions as permissions
 import json
 from pathlib import Path
 import sys
@@ -50,7 +51,7 @@ def save_profile(text,vision,path=PROFILE,installed=None,cpu_models=None):
     available=installed_models() if installed is None else set(installed)
     if text not in CANDIDATES or vision not in VISION_MODELS or text not in available or vision not in available:
         raise ValueError("请先安装受支持的本地模型")
-    path=Path(path);temp=path.with_suffix(".tmp")
+    path=Path(path);temp=path.with_suffix(".tmp");permissions.require_internal(path);permissions.require_internal(temp)
     if cpu_models is None:cpu_models=[m for m in {text,vision} if cpu_required(m,path)]
     temp.write_text(json.dumps({"text_model":text,"vision_model":vision,"cpu_models":[m for m in cpu_models if m in CANDIDATES]},ensure_ascii=False),encoding="utf-8")
     temp.replace(path)

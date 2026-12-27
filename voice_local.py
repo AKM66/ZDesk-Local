@@ -1,4 +1,5 @@
 """Local-only Windows Chinese speech. No audio recording files or cloud APIs."""
+import file_permissions as permissions
 import base64
 import json
 import os
@@ -95,6 +96,7 @@ def validate_neural():
         raise RuntimeError("神经语音回环未通过，保持 Windows 本地语音备用方案")
     marker=root/NEURAL_MARKER
     temporary=marker.with_suffix(".tmp")
+    permissions.require_internal(marker);permissions.require_internal(temporary)
     temporary.write_text(json.dumps({"schema":NEURAL_SCHEMA,"validated":True,"files":signature},
                                     ensure_ascii=False),encoding="utf-8")
     temporary.replace(marker)

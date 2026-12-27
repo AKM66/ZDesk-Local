@@ -1,6 +1,19 @@
 @echo off
 setlocal EnableExtensions DisableDelayedExpansion
 cd /d "%~dp0"
+powershell.exe -NoLogo -NoProfile -NonInteractive -File "%CD%\runtime-path-guard.ps1"
+if errorlevel 1 (
+ echo ZDesk refused this path to avoid unapproved C drive writes.
+ pause
+ exit /b 1
+)
+if not exist "%CD%\.zdesk-state\tmp" mkdir "%CD%\.zdesk-state\tmp"
+if not exist "%CD%\.zdesk-state\tmp" exit /b 1
+set "TEMP=%CD%\.zdesk-state\tmp"
+set "TMP=%TEMP%"
+set "TMPDIR=%TEMP%"
+set "OLLAMA_TMPDIR=%TEMP%"
+set "PIP_CACHE_DIR=%CD%\.zdesk-state\pip-cache"
 set "OLLAMA_HOST=127.0.0.1:11435"
 set "OLLAMA_MODELS=%CD%\models"
 set "CUDA_VISIBLE_DEVICES=-1"
@@ -45,13 +58,27 @@ if not exist "ollama-staging\ollama.exe" goto fail
 ren "ollama-staging" "ollama" || goto fail
 :model
 curl.exe --noproxy "*" -fsS http://127.0.0.1:11435/api/tags >nul 2>nul && goto existing
+setlocal
+if not exist "%CD%\.zdesk-state\ollama-home" mkdir "%CD%\.zdesk-state\ollama-home"
+set "HOME=%CD%\.zdesk-state\ollama-home"
+set "USERPROFILE=%HOME%"
+set "LOCALAPPDATA=%HOME%\AppData\Local"
+set "APPDATA=%HOME%\AppData\Roaming"
 start "ZDesk local Ollama" /min "ollama\ollama.exe" serve
+endlocal
 curl.exe --noproxy "*" -fsS --retry 20 --retry-connrefused --retry-delay 1 http://127.0.0.1:11435/api/tags >nul || goto fail
 powershell.exe -NoLogo -NoProfile -NonInteractive -File "%CD%\runtime-owner.ps1" -Mode Listener || goto conflict
 :pull
 powershell.exe -NoLogo -NoProfile -NonInteractive -File "%CD%\runtime-owner.ps1" -Mode Ready && goto ready
 echo Downloading the local model; this can take a while...
-"ollama\ollama.exe" pull qwen2.5vl:3b || goto fail
+setlocal
+set "HOME=%CD%\.zdesk-state\ollama-home"
+set "USERPROFILE=%HOME%"
+set "LOCALAPPDATA=%HOME%\AppData\Local"
+set "APPDATA=%HOME%\AppData\Roaming"
+"ollama\ollama.exe" pull qwen2.5vl:3b
+set "PULL_RESULT=%ERRORLEVEL%"
+endlocal & if not "%PULL_RESULT%"=="0" goto fail
 powershell.exe -NoLogo -NoProfile -NonInteractive -File "%CD%\runtime-owner.ps1" -Mode Ready || goto fail
 goto ready
 :existing

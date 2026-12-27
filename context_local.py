@@ -6,6 +6,7 @@ not permissions. Resolved tasks must use the normal router and guards.
 """
 from contextlib import contextmanager
 from pathlib import Path
+import file_permissions as permissions
 import json
 import math
 import os
@@ -16,7 +17,7 @@ import threading
 import time
 import office_local as office
 
-ROOT=Path(os.environ.get("LOCALAPPDATA",str(Path.home()))) / "ZDesk"
+ROOT=permissions.state_root()
 DEFAULT_FILE=ROOT/"task_context.json"
 SCHEMA=1
 MAX_FILES=24
@@ -190,6 +191,7 @@ class TaskContext:
         with self._lock:
             lockpath=self.path.with_name(self.path.name+".lock")
             try:
+                permissions.require_internal(self.path);permissions.require_internal(lockpath)
                 self.path.parent.mkdir(parents=True,exist_ok=True)
                 f=lockpath.open("a+b")
             except OSError as exc:
@@ -293,6 +295,7 @@ class TaskContext:
                 data[oldest].pop(0)
                 payload=json.dumps(data,ensure_ascii=False,separators=(",",":"))
             # Unique temp file, fsync and same-volume atomic replace.
+            permissions.require_internal(self.path)
             with tempfile.NamedTemporaryFile("w",encoding="utf-8",dir=self.path.parent,
                                              prefix=".task_context-",suffix=".tmp",delete=False) as f:
                 temporary=Path(f.name)
@@ -367,7 +370,7 @@ class TaskContext:
 
     def clear(self):
         with self._transaction():
-            try:self.path.unlink(missing_ok=True)
+            try:permissions.require_internal(self.path);self.path.unlink(missing_ok=True)
             except OSError as exc:raise ContextError("无法清除本地任务上下文。") from exc
         return True
 

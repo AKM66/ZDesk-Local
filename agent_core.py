@@ -1,4 +1,5 @@
 """Validated local tools. Text from observations can never grant execution permission."""
+import file_permissions as permissions
 import re
 from pathlib import Path
 import task_local as tasks
@@ -134,6 +135,9 @@ def run_read_tool(request, cancelled=lambda:False):
         if cancelled():return ""
         content=request["text"]
         if not isinstance(content,str) or not 1<=len(content)<=2000:raise ValueError("内容无效")
+        approved=permissions.require(path,"create")
+        path=Path(approved.resolved)
+        if cancelled():return ""
         with path.open("x",encoding="utf-8",newline="") as f:f.write(content)
         if path.read_bytes()!=content.encode("utf-8"):
             raise RuntimeError("新文件已创建，但回读校验不匹配")
