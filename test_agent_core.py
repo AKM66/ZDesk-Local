@@ -17,6 +17,9 @@ class CoreTests(unittest.TestCase):
     def test_model_plan_authority(self):
         goal="打开计算器，同时打开GitHub"
         self.assertEqual(len(agent_core.validate_model_chain(goal,["打开计算器","打开GitHub"])),2)
+        self.assertEqual(len(agent_core.validate_model_chain(goal,["open_app: 计算器","open_app: GitHub"])),2)
+        self.assertEqual(len(agent_core.validate_model_chain(goal,["打开计算器","打开 GitHub"])),2)
+        self.assertIsNone(agent_core.validate_model_chain(goal,["open_app: 计算器","open_url: https://example.com"]))
         self.assertIsNone(agent_core.validate_model_chain(goal,["打开计算器","打开https://example.com"]))
         self.assertIsNone(agent_core.validate_model_chain(goal,["打开计算器"]))
         self.assertIsNone(agent_core.validate_model_chain("不要打开计算器",["打开计算器"]))

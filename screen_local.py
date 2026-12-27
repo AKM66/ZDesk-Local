@@ -223,7 +223,7 @@ def exact_click(goal, targets, history=()):
 
 # Small bilingual equivalents used only for explicit, single-control commands.
 ALIASES = {"保存":("save",), "取消":("cancel",), "帮助":("help",), "应用":("apply","apply changes"),
-           "确定":("ok",), "关闭":("close",), "下一步":("next",), "上一步":("back",), "搜索":("search",)}
+           "确定":("ok",), "重新连接":("重连","reconnect","retry connection"), "关闭":("close",), "下一步":("next",), "上一步":("back",), "搜索":("search",)}
 def exact_input(goal, targets, history=()):
     m=re.fullmatch(r"(?:请\s*)?(?:在当前(?:编辑框|输入框)\s*)?输入\s*[“\"‘'](.{1,500})[”\"’'](?:[，,]?\s*(?:文字出现后)?停止)?[。]?",goal.strip(),re.S)
     if not m:return None

@@ -22,7 +22,7 @@ start-ollama.cmd 只是手动启动本地模型服务的诊断入口，不需要
 - 支持多个应用或网页、搜索、用户明确指定的文件与目录。例如“打开计算器和记事本”“打开 GitHub，然后百度搜索 STM32”“列出目录 E:/zd”“读取文件 E:/zd/README.md”。新建文本示例：新建文件 E:/zd/示例.txt，内容为“你好”。只能创建新 txt/md，不覆盖已有文件，写完逐字节核对。
 - 屏幕动作执行前核对窗口和目标区域。执行后重新观察屏幕变化；变化只证明界面发生变化，不等于任务成功。界面变化导致坐标过期时，可以重新识别一次，持续变化则暂停。模糊或有后果的动作仍要求用户确认。
 - 模型选择图标可切换已经安装的文字规划模型和视觉模型。支持原 qwen2.5vl:3b、qwen3.5:4b-q4_K_M、qwen3.5:9b-q4_K_M（更大内存设备可选）、qwen3:4b-instruct，以及可选 nemotron-3.5-bolt:e4b-q4_K_M；未安装或未验证的模型不会自动下载或启用。配置仅在本地 model-profile.json，故障时回退旧 Qwen 模型，避免生成过半后重复回复。
-- 本地升级：启动桌助后，另开 PowerShell，在 ZDesk 目录设置 OLLAMA_HOST=127.0.0.1:11435（PowerShell 使用 $env:OLLAMA_HOST），执行 ollama/ollama.exe pull qwen3.5:4b-q4_K_M。约 3.3GB 权重。源码版可以运行 python -B benchmark_models.py qwen2.5vl:3b，再执行 python -B benchmark_models.py qwen3.5:4b-q4_K_M --activate，先核对真实推理、速度和合成图像结果再启用。测试是基础能力检查，不代表能处理所有真实桌面任务。
+- 本地升级：启动桌助后，另开 PowerShell，在 ZDesk 目录设置 OLLAMA_HOST=127.0.0.1:11435（PowerShell 使用 $env:OLLAMA_HOST），执行 ollama/ollama.exe pull qwen3.5:4b-q4_K_M。约 3.3GB 权重。源码版可以运行 python -B benchmark_models.py qwen2.5vl:3b，再执行 python -B benchmark_models.py qwen3.5:4b-q4_K_M --activate，先核对真实推理、速度和合成图像结果再启用。若 Vulkan 异常，增加 --cpu 可单独测试 CPU 并记录该模型的本机后端。测试是基础能力检查，不代表能处理所有真实桌面任务。
 - 文字聊天在本机保存最近 40 条消息，仅载入一定长度的最近上下文。输入“记住我喜欢简短回答”会明确保存最多 24 条偏好；不记录原始屏幕图像、麦克风音频或文件读取内容，也尽量过滤常见敏感信息标识。点对话记录中的清空图标删除本地历史与偏好；路径位于 Windows 用户的 LOCALAPPDATA/ZDesk。不要把密码、密钥等敏感信息输入聊天。
 - 较复杂的分析、规划请求或“深度分析”“仔细推理”等明确请求，支持的 Qwen3.5 模型会尝试更长的本地推理，通常较慢。一般聊天保持不显示内部推理内容。
 

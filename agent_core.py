@@ -76,7 +76,22 @@ def validate_model_chain(goal, commands):
         if not isinstance(part,str) or not part.strip():return None
         part=part.strip()
         i=source.find(part,position)
-        if i<0:return None
+        if i<0:
+            # Some small local models label their proposal with a tool name.
+            # Accept only known labels and reconstruct a substring of the original request.
+            m=re.fullmatch(r"(open_app|open_url|search|list_dir|read_text)\s*:\s*(.+)",part,re.I)
+            if m:
+                verb={"open_app":"打开","open_url":"打开","search":"搜索","list_dir":"列出目录","read_text":"读取文件"}[m[1].lower()]
+            else:
+                m=re.fullmatch(r"(打开|启动|访问|搜索|列出目录|读取文件)\s*(.+)",part)
+                if not m:return None
+                verb=m[1]
+            # Only normalize whitespace between the verb and its argument;
+            # preserve the argument exactly (including spaces in file names).
+            options=[verb+m[2],verb+" "+m[2]]
+            found=[(source.find(v,position),v) for v in options if source.find(v,position)>=0]
+            if not found:return None
+            i,part=min(found)
         skipped=source[position:i]
         if re.sub(r"(?:然后|接着|之后|并且|并|再|同时|另外|，|,|；|;|\s)+","",skipped):return None
         request=tool_request(part)

@@ -40,21 +40,23 @@ def choose(report,model):
     if not all(t["passed"] for t in new[:3]):return None
     warm=sum(t["seconds"] for t in new[1:3])
     baseline_warm=sum(t["seconds"] for t in old[1:3])
-    if warm>max(15,baseline_warm*2+6):return None
+    if warm>max(30 if report.get(model,{}).get("cpu") else 15,baseline_warm*2+6):return None
     if new[0]["seconds"]>90:return None
     vision=model if new[3]["passed"] and new[3]["seconds"]<=max(40,old[3]["seconds"]*2+10) else model_local.BASELINE
     return {"text_model":model,"vision_model":vision}
 
 def main():
-    a=argparse.ArgumentParser();a.add_argument("model",choices=sorted(model_local.CANDIDATES));a.add_argument("--activate",action="store_true");args=a.parse_args()
+    a=argparse.ArgumentParser();a.add_argument("model",choices=sorted(model_local.CANDIDATES));a.add_argument("--activate",action="store_true");a.add_argument("--cpu",action="store_true");args=a.parse_args()
     try:report=json.loads(REPORT.read_text(encoding="utf-8"))
     except (OSError,ValueError):report={}
+    if args.cpu:agent.CPU_MODELS.add(args.model)
     report[args.model]=run(args.model)
+    report[args.model]["cpu"]=args.cpu
     REPORT.write_text(json.dumps(report,ensure_ascii=False,indent=2),encoding="utf-8")
     if args.activate:
         profile=choose(report,args.model)
         if profile:
-            model_local.PROFILE.write_text(json.dumps(profile,ensure_ascii=False,indent=2),encoding="utf-8")
+            model_local.save_profile(profile["text_model"],profile["vision_model"],cpu_models=[args.model] if args.cpu else [])
             print("Activated:",profile,flush=True)
         else:print("Candidate did not meet the test gate; original profile remains unchanged.",flush=True)
 
