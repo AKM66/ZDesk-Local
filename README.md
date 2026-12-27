@@ -2,9 +2,17 @@
 
 双击 `start-agent.cmd`。控制器、Windows UI Automation、Windows 本地 OCR 和 Ollama 视觉/文字模型都在本机运行。模型 API 只使用 `127.0.0.1:11435`，不走系统代理，不自动下载或上传截图、任务或识别结果。
 
+## Windows 下载版
+
+1. 从 [Releases](https://github.com/AKM66/ZDesk-Local/releases) 下载 Windows x64 ZIP，完整解压到可写目录（不需要 Python）。
+2. **首次安装**：双击 setup-local.cmd 并确认下载。它会下载官方 Ollama v0.40.26（校验 SHA-256）及本地 qwen2.5vl:3b 模型，首次联网下载约 5 GB，解压后需要额外磁盘空间。已有完整运行时和模型可跳过此步骤。如果下载受网络限制，可先从 [Ollama 官方发布页](https://github.com/ollama/ollama/releases/tag/v0.40.26) 手动下载 ollama-windows-amd64.zip，放到 ZDesk 目录，再执行 setup-local.cmd（仍会校验哈希）。
+3. **日常使用**：双击 start-agent.cmd，不自动联网下载模型。输入“打开 DeepSeek 网页版”按回车即可尝试操作（网页本身需联网）。普通聊天和识屏本地推理可离线运行。
+
+start-ollama.cmd 只是手动启动本地模型服务的诊断入口，不需要另外打开。ZIP 不包含第三方模型权重或 Ollama 运行时。
+
 ## 本机启动
 
-- 保留现有 `ollama\ollama.exe` 和 `models` 下的 `qwen2.5vl:3b`；Python 需要 Tk 和 Pillow。
+- 保留现有 `ollama\ollama.exe` 和 `models` 下的 `qwen2.5vl:3b`；源码运行需要 Python、Tk 和 Pillow；Windows 下载版自带程序运行环境。
 - 使用独立的本地 Ollama 端口 11435，默认走 Vulkan，避免本机实测的 CUDA 崩溃。失败后本次程序会记住 CPU 回退，不每次重复尝试 GPU。模型使用后保留 10 分钟。
 - 若缺少运行时、模型或 OCR 语言包，程序提示；不私自联网下载。OCR 使用 Windows 已安装的识别语言。关闭本地 Ollama 窗口可停止服务。
 

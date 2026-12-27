@@ -16,19 +16,19 @@ start "ZDesk local Ollama" /min "ollama\ollama.exe" serve
 curl.exe --noproxy "*" -fsS --retry 20 --retry-connrefused --retry-delay 1 http://127.0.0.1:11435/api/tags >nul || goto fail
 :model
 curl.exe --noproxy "*" -fsS http://127.0.0.1:11435/api/tags | findstr /L /C:"qwen2.5vl:3b" >nul || goto missingmodel
-if exist "agent.py" (
+if exist "ZDesk.exe" (
+ start "" ZDesk.exe
+) else if exist "agent.py" (
  python -B -c "import tkinter; from PIL import ImageGrab" || goto pythonfail
  python -B agent.py
-) else if exist "ZDesk.exe" (
- start "" ZDesk.exe
 ) else goto fail
 exit /b
 :missing
-echo Local Ollama runtime missing. Install it deliberately before offline use.
+echo Local Ollama runtime missing. Run setup-local.cmd once before offline use.
 pause
 exit /b 1
 :missingmodel
-echo Local qwen2.5vl:3b model missing. Download it deliberately before offline use. No automatic cloud requests.
+echo Local qwen2.5vl:3b model missing. Run setup-local.cmd once. No automatic cloud requests.
 pause
 exit /b 1
 :pythonfail
