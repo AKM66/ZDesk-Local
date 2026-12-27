@@ -6,6 +6,7 @@ import threading
 import tkinter as tk
 from tkinter import ttk
 from PIL import Image, ImageDraw, ImageTk
+import model_local
 
 BG="#19222f"
 FIELD="#273442"
@@ -133,6 +134,12 @@ class Overlay:
             ellipse((13,13,19,19),width=1.5)
         elif kind=="force":
             line([(17,5),(8,18),(15,18),(13,27),(24,12),(17,12),(17,5)])
+        elif kind=="model":
+            rect((8,8,24,24),radius=3)
+            rect((12,12,20,20),radius=1,width=1.4)
+            for x in (11,16,21):
+                line([(x,4),(x,8)],width=1.4);line([(x,24),(x,28)],width=1.4)
+                line([(4,x),(8,x)],width=1.4);line([(24,x),(28,x)],width=1.4)
         elif kind=="confirm":line([(8,16),(14,22),(25,10)],width=2.6)
         else:ellipse((9,9,23,23))
         return ImageTk.PhotoImage(im.resize((size,size),Image.Resampling.LANCZOS))
@@ -185,7 +192,7 @@ class Overlay:
         r=tk.Frame(self.body,bg=BG);r.pack(fill="x",pady=(0,self.px(9)))
         mark=tk.Canvas(r,width=self.px(29),height=self.px(29),bg=BG,highlightthickness=0)
         mark.pack(side="left",padx=(0,self.px(8)))
-        n=self.px(29);mark.create_oval(1,1,n-1,n-1,fill="#264c68",outline="#82d6ff",width=1)
+        n=self.px(29);self.mark=mark;self.mark_ring=mark.create_oval(1,1,n-1,n-1,fill="#264c68",outline="#82d6ff",width=1)
         mark.create_line(n*.29,n*.31,n*.70,n*.31,n*.31,n*.68,n*.72,n*.68,fill="#e0f5ff",width=self.px(2),capstyle="round",joinstyle="round")
         name=tk.Label(r,text="ZDesk",font=self.font(12,"bold"),bg=BG,fg=TEXT)
         name.pack(side="left")
@@ -194,8 +201,57 @@ class Overlay:
         self.hide_btn=self.button(r,"—",self.hide);self.hide_btn._hint="隐藏浮窗";self.hide_btn.pack(side="right")
         self.more_btn=self.button(r,"详情",lambda:self.toggle("details"));self.more_btn._hint="识屏与操作详情";self.more_btn.pack(side="right")
         self.history_btn=self.button(r,"对话",lambda:self.toggle("history"));self.history_btn._hint="对话记录";self.history_btn.pack(side="right")
+        self.model_btn=self.button(r,"切换本地模型",self.model_settings,icon="model");self.model_btn.pack(side="right")
+        self.pulse_index=0;self.root.after(450,self.pulse_status)
         for item in (r,mark,name):
             item.bind("<ButtonPress-1>",self.drag_start);item.bind("<B1-Motion>",self.drag_move)
+    def pulse_status(self):
+        try:
+            pulse=("#72b2e0","#8ad5ff","#d7f6ff","#8ad5ff")
+            if self.busy or self.voice_state!="off":
+                self.pulse_index=(self.pulse_index+1)%len(pulse)
+                color=pulse[self.pulse_index]
+                fill={"listening":"#285a64","speaking":"#395779","review":"#756042"}.get(self.voice_state,"#264c68")
+                self.mark.itemconfigure(self.mark_ring,outline=color,fill=fill,width=2)
+            else:self.mark.itemconfigure(self.mark_ring,outline="#82d6ff",fill="#264c68",width=1)
+            self.root.after(350,self.pulse_status)
+        except tk.TclError:pass
+    def model_settings(self):
+        if self.busy or self.voice_state!="off":
+            self.app.log("请先完成任务或停止语音，再切换模型。");return
+        try:installed=model_local.installed_models()
+        except Exception as exc:
+            self.app.log("本地模型服务不可用："+str(exc));return
+        if not installed:
+            self.app.log("未检测到受支持的本地模型。");return
+        self.hide_tip()
+        win=tk.Toplevel(self.root);win.title("ZDesk 本地模型");win.configure(bg=BG)
+        win.transient(self.root);win.attributes("-topmost",True);win.resizable(False,False)
+        pane=tk.Frame(win,bg=BG,padx=16,pady=14);pane.pack()
+        self.label(pane,"模型选择（全部本地）",TEXT).pack(anchor="w")
+        self.label(pane,"只显示已经安装的模型，不自动下载。").pack(anchor="w",pady=(4,10))
+        text,vision=model_local.load_profile()
+        t=tk.StringVar(value=text if text in installed else sorted(installed)[0])
+        views=sorted(installed&model_local.VISION_MODELS)
+        v=tk.StringVar(value=vision if vision in views else (views[0] if views else ""))
+        self.label(pane,"文本对话 / 任务规划").pack(anchor="w")
+        ttk.Combobox(pane,textvariable=t,values=sorted(installed),state="readonly",width=34).pack(fill="x",pady=(3,10))
+        self.label(pane,"视觉识屏").pack(anchor="w")
+        ttk.Combobox(pane,textvariable=v,values=views,state="readonly",width=34).pack(fill="x",pady=(3,8))
+        self.label(pane,"未验证模型可能较慢或不稳定。").pack(anchor="w")
+        status=self.label(pane,"",DANGER);status.pack(anchor="w",pady=(2,5))
+        row=tk.Frame(pane,bg=BG);row.pack(fill="x")
+        def apply():
+            try:
+                model_local.save_profile(t.get(),v.get(),installed=installed)
+                self.app.log("已切换："+t.get()+" / "+v.get())
+                win.destroy()
+            except (OSError,ValueError) as exc:status.config(text=str(exc))
+        self.button(row,"确认模型设置",apply,primary=True,icon="confirm").pack(side="right")
+        self.button(row,"关闭模型设置",win.destroy,icon="close").pack(side="right")
+        win.bind("<Escape>",lambda e:win.destroy())
+        win.geometry("+%d+%d"%(self.root.winfo_x()+20,self.root.winfo_y()+self.root.winfo_height()+10))
+        win.grab_set()
     def make_composer(self):
         a=self.app
         field=tk.Canvas(self.body,bg=BG,height=self.px(49),highlightthickness=0,bd=0)
@@ -267,7 +323,7 @@ class Overlay:
         line=tk.Frame(self.history,bg=BORDER,height=1);line.pack(fill="x",pady=(self.px(6),self.px(10)))
         top=tk.Frame(self.history,bg=BG);top.pack(fill="x")
         self.label(top,"对话记录",TEXT).pack(side="left")
-        a.chat_clear=self.button(top,"清空",a.clear_chat);a.chat_clear.pack(side="right")
+        a.chat_clear=self.button(top,"清空",a.clear_chat);a.chat_clear._hint="清除对话和本地记忆";a.chat_clear.pack(side="right")
         a.chat_view=tk.Text(self.history,height=10,state="disabled",wrap="word",font=self.font(11),
                             bg=PANEL,fg=TEXT,padx=self.px(11),pady=self.px(9),
                             relief="flat",bd=0,highlightthickness=0,selectbackground="#3b657f")

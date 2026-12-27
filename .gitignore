@@ -7,3 +7,6 @@ ollama/
 .env
 *.log
 *.crdownload
+
+model-profile.json
+model-benchmark.json
