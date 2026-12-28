@@ -92,7 +92,44 @@ def invoke_scroll(hwnd,evidence,amount):
     return _native_dispatch(hwnd,evidence,"scroll",amount)
 
 
-def _native_dispatch(hwnd,evidence,operation,amount=None):
+NATIVE_STATE_FIELDS={"toggle":"toggle_state","select":"selected","expand":"expand_state"}
+
+
+def state_value(t,operation):
+    """Known, actionable state from a real enabled UIA provider; no OCR/icon guessing."""
+    if (t.get("source")!="uia" or t.get("clipped") or not t.get("runtime_id") or
+        not t.get("process_id") or not t.get("native_role") or t.get("label_origin")!="name" or
+        not t.get("text") or t.get("native_name")!=t.get("text")):return None
+    value=t.get(NATIVE_STATE_FIELDS.get(operation,""))
+    if operation=="toggle" and value in ("On","Off"):return value
+    if operation=="select" and type(value) is bool:return value
+    if operation=="expand" and value in ("Expanded","Collapsed"):return value
+    return None
+
+
+def valid_desired_state(operation,desired):
+    return (operation=="toggle" and desired in ("On","Off") or
+            operation=="select" and desired is True or
+            operation=="expand" and desired in ("Expanded","Collapsed"))
+
+
+def invoke_state(hwnd,evidence,operation,desired):
+    """One idempotent semantic action; no mouse fallback or repeated toggles."""
+    if not valid_desired_state(operation,desired):raise ValueError("未知原生控件目标状态")
+    before=state_value(evidence,operation)
+    if before is None:raise StaleControl("未确认原生控件状态，不能派发动作")
+    if before==desired:raise StaleControl("状态已符合目标，请直接重新观察，不重复派发")
+    return _native_dispatch(hwnd,evidence,operation,desired=desired)
+
+
+def state_readback(before,after,operation,desired):
+    """Require the exact same native provider/control and the requested state."""
+    if state_value(before,operation) is None or not valid_desired_state(operation,desired):return None
+    matches=[t for t in after if same_native_identity(before,t) and not t.get("clipped")]
+    return matches[0] if len(matches)==1 and state_value(matches[0],operation)==desired else None
+
+
+def _native_dispatch(hwnd,evidence,operation,amount=None,desired=None):
     """Revalidate before dispatch; never retry an uncertain native action."""
     if evidence.get("source")!="uia" or not evidence.get("runtime_id") or operation=="invoke" and not evidence.get("invokable"):
         raise ValueError("没有稳定的本地 UIA 调用目标")
@@ -105,6 +142,8 @@ def _native_dispatch(hwnd,evidence,operation,amount=None):
     if operation=="scroll":
         want.update(operation="scroll",amount=amount,scroll_v_percent=evidence["scroll_v_percent"],
                     scroll_v_view=evidence.get("scroll_v_view"))
+    if operation in NATIVE_STATE_FIELDS:
+        want.update(operation=operation,expected_state=state_value(evidence,operation),desired_state=desired)
     payload={"hwnd":int(hwnd),"invoke":want}
     try:
         proc=subprocess.run(helper_command(),input=json.dumps(payload,ensure_ascii=False),text=True,encoding="utf-8",capture_output=True,timeout=8,creationflags=getattr(subprocess,"CREATE_NO_WINDOW",0))
@@ -687,6 +726,8 @@ def resolve_action(result, targets, box, vision=False):
 
 def screen_still_matches(old, new, action):
     if old.size!=new.size:return False
+    if action.get("action")=="native_state":
+        return valid_desired_state(action.get("state_op"),action.get("desired_state")) and state_value(action.get("evidence",{}),action.get("state_op")) is not None
     if action.get("native_scroll") and action.get("action")=="scroll":
         return can_scroll(action.get("evidence",{}),action.get("amount"))
     if action.get("action") not in ("click","scroll","move","double_click","right_click","drag"):return True

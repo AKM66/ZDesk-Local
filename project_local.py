@@ -1,7 +1,7 @@
 """New bounded local projects with trusted manifests and explicit file grants.
 
 The local model supplies source content, not paths, scripts or build commands.
-Fixed templates provide entry points and CMake files; Qt source and header are generated together.
+Fixed templates provide entry points, Qt wrappers and CMake files.
 All source is generated and validated in memory before any output is created.
 """
 from dataclasses import dataclass
@@ -23,7 +23,7 @@ BATCHES={
     ("python","modular"):(("app.py",),("test_app.py",)),
     ("c","modular"):(("app.c",),),
     ("cpp","modular"):(("app.cpp",),),
-    ("qt_cpp","modular"):(("mainwindow.h","mainwindow.cpp"),),
+    ("qt_cpp","modular"):(("constructor_body",),),
 }
 PY=re.compile(r"(?<![A-Za-z0-9])Python(?:\s*3(?:\.\d+)?)?(?![A-Za-z0-9])",re.I)
 QT=re.compile(r"(?<![A-Za-z0-9])Qt(?:\s*[56](?:\.\d+)*)?(?![A-Za-z0-9])",re.I)
@@ -37,6 +37,7 @@ EDITOR_END=re.compile(r"(?:，|,|；|;)?\s*(?:然后|接着|最后|并|再)\s*(?
 EDITOR_END2=re.compile(r"(?:，|,|；|;)?\s*(?:然后|接着|最后|并|再)\s*打开\s*(?:VS\s*Code|Visual\s*Studio\s*Code)(?:\s*(?:查看|打开)(?:该|此)?(?:工程|项目))?\s*$",re.I)
 PATH_SUFFIX=re.compile(r'(?:保存到|存到|放到|生成到|创建到|目录为|路径为)\s*(?:[“"]([^”"]+)[”"]|([A-Za-z]:[\\/][^<>|*?\r\n，,。；;]+))\s*$',re.I)
 PATH_HINT=re.compile(r"保存到|存到|放到|生成到|创建到|目录为|路径为")
+BUILD_SUFFIX=re.compile(r"(?:[，,；;]\s*)?(?:并且|并|然后|接着|再)?\s*(?:完整(?:构建|编译)(?:检查|校验|验证)?|构建(?:检查|校验|验证)|编译(?:并)?链接(?:检查|校验|验证)?)\s*$")
 VERIFY_SUFFIX=re.compile(r"(?:[，,；;]\s*)?(?:并且|并|然后|接着|再)?\s*(?:仅?静态编译(?:检查|校验|验证)|编译(?:检查|校验|验证)|语法(?:检查|校验))\s*$")
 EXEC_TAIL=re.compile(r"(?:[，,；;]\s*|然后|接着|最后|并且|并|再)\s*(?:自动(?:运行|编译|安装)|运行|执行|编译|构建|下载安装|安装|下载|联网|发送|上传|提交|发布|删除|覆盖|修改|改写|启动代码|运行测试|执行测试)",re.I)
 RESERVED=re.compile(r"^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\.|$)",re.I)
@@ -55,6 +56,7 @@ class ProjectPlan:
     directories:tuple=()
     base_dir:str|None=None
     verify_compiler:bool=False
+    build_compiler:bool=False
 
 def _details(goal):
     if not isinstance(goal,str) or len(goal)>1000:raise ValueError("工程任务内容无效或过长。")
@@ -69,9 +71,11 @@ def _details(goal):
     raw=(path_match[1] or path_match[2]).strip() if path_match else None
     body=s[:path_match.start()].strip("，,；; ") if path_match else s
     if not raw and PATH_HINT.search(body):raise ValueError("请给出明确、全新的本机绝对工程目录。")
-    compiler=VERIFY_SUFFIX.search(body)
-    verify_compiler=bool(compiler)
-    if compiler:body=body[:compiler.start()].strip(" ，,；;")
+    build=BUILD_SUFFIX.search(body)
+    compiler=VERIFY_SUFFIX.search(body) if not build else None
+    build_compiler=bool(build)
+    verify_compiler=bool(build or compiler)
+    if build or compiler:body=body[:(build or compiler).start()].strip(" ，,；;")
     if EXEC_TAIL.search(body):raise ValueError("本任务只新建并静态检查源码，不自动编译、运行、安装、发布或修改已有文件；请单独确认其它任务。")
     if UNSUPPORTED.search(body):raise ValueError("当前为 Python/C/C++/Qt Widgets 新工程模板；指定芯片、SDK 或其它工具链时，需提供相应模板后再生成。")
     tokens={name for name,pattern in (("python",PY),("qt_cpp",QT),("cpp",CPP),("c",C)) if pattern.search(body)}
@@ -91,7 +95,7 @@ def _details(goal):
     if len(topic)>180 or any(ord(ch)<32 for ch in topic):raise ValueError("请将项目核心功能限制在 180 字以内。")
     # Remaining paths in topic would be unseen scope; do not pass to model.
     if re.search(r"[A-Za-z]:[\\/]|https?://|\\\\",topic):raise ValueError("请把保存目录单独写在“保存到”后；不要在工程功能中嵌入本机路径或网址。")
-    return language,variant,topic,raw,open_editor,verify_compiler
+    return language,variant,topic,raw,open_editor,verify_compiler,build_compiler
 
 def _valid_directory(raw):
     p=Path(raw)
@@ -117,7 +121,7 @@ def _missing_directories(root):
     return tuple(str(x) for x in reversed(missing))
 
 def compile_project(goal,default_root=None):
-    language,variant,topic,raw,open_editor,verify_compiler=_details(goal)
+    language,variant,topic,raw,open_editor,verify_compiler,build_compiler=_details(goal)
     base=None
     if raw:root=_valid_directory(raw)
     else:
@@ -125,12 +129,12 @@ def compile_project(goal,default_root=None):
         prefix={"python":"Python","c":"C","cpp":"Cpp","qt_cpp":"QtCpp"}[language]
         root=_valid_directory(base/(prefix+"-project-"+time.strftime("%Y%m%d-%H%M%S")+"-"+uuid.uuid4().hex[:6]))
     files=tuple(str(root/name) for name in MANIFEST[(language,variant)])
-    return ProjectPlan(goal,topic,str(root),files,open_editor,language,variant,_missing_directories(root),str(base) if base else None,verify_compiler)
+    return ProjectPlan(goal,topic,str(root),files,open_editor,language,variant,_missing_directories(root),str(base) if base else None,verify_compiler,build_compiler)
 
 def _preflight(plan):
     if not isinstance(plan,ProjectPlan):raise ValueError("无效工程计划")
-    language,variant,topic,raw,open_editor,verify_compiler=_details(plan.goal)
-    if (language,variant,topic,open_editor,verify_compiler)!=(plan.language,plan.variant,plan.topic,plan.open_editor,plan.verify_compiler):
+    language,variant,topic,raw,open_editor,verify_compiler,build_compiler=_details(plan.goal)
+    if (language,variant,topic,open_editor,verify_compiler,build_compiler)!=(plan.language,plan.variant,plan.topic,plan.open_editor,plan.verify_compiler,plan.build_compiler):
         raise ValueError("工程计划与原始指令不一致。")
     root=_valid_directory(plan.root)
     if raw:
@@ -164,7 +168,8 @@ def describe(plan):
         "（只创建下列目录/文件，先在内存生成及静态检查，不运行、不下载安装）：\n"
         +"需要新建的完整目录（由上到下）：\n"+"\n".join(plan.directories)
         +"\n\n需要新建的完整文件：\n"+"\n".join(plan.files)
-        +"\n\n已有文件与目录不覆盖。"+("\n本次还明确请求静态编译校验：只允许在 ZDesk 自有隔离临时目录中调用已安装的可信编译器进行仅语法检查，不运行构建脚本、不运行程序、不下载安装或联网。" if plan.verify_compiler else "")
+        +"\n\n已有文件与目录不覆盖。"+("\n本次还明确请求静态编译校验：只允许在 ZDesk 自有隔离临时目录中调用已安装的可信编译器进行仅语法检查，不运行构建脚本、不运行程序、不下载安装或联网。" if plan.verify_compiler and not plan.build_compiler else "")
+        +("\n本次还明确请求完整构建检查：只在 ZDesk 自有隔离临时目录调用已安装的可信编译器编译、链接固定清单，临时 PE 产物哈希核验后清理；不运行程序、构建脚本，不导出可执行文件、不下载安装或联网。" if plan.build_compiler else "")
     )
 
 def model_files(plan):
@@ -176,7 +181,7 @@ def generation_batches(plan):
 def generation_schema(plan,batch=None):
     keys=tuple(batch) if batch is not None else model_files(plan)
     if keys not in generation_batches(plan) and keys!=model_files(plan):raise ValueError("非固定生成批次")
-    return {"type":"object","properties":{key:{"type":"string","minLength":1,"maxLength":MAX_GENERATED} for key in keys},"required":list(keys),"additionalProperties":False}
+    return {"type":"object","properties":{key:{"type":"string","minLength":1,"maxLength":3000 if key=="constructor_body" else MAX_GENERATED} for key in keys},"required":list(keys),"additionalProperties":False}
 
 def _batch_content(raw,keys,limit=MAX_GENERATED):
     if not isinstance(raw,str) or len(raw)>33000:raise ValueError("工程模型内容缺失或超出长度限制")
@@ -211,32 +216,111 @@ def _python_tree(name,content):
                 raise ValueError(name+" 包含未经授权的系统操作")
     return tree
 
-def _normalize_qt_batch(content):
-    """Remove only redundant standalone Qt annotations from plain Widgets code."""
-    if not {"mainwindow.h","mainwindow.cpp"}<=set(content):return
-    original={name:content[name] for name in ("mainwindow.h","mainwindow.cpp")}
-    whole="\n".join(original.values())
-    if re.search(r'\bint\s+main\s*\(',whole):
-        raise ValueError("Qt source must not define an additional main()")
-    if re.search(r'#\s*include\s*[^\n]*\.moc\b',whole):
-        raise ValueError("Qt source must not include MOC files")
-    if re.search(r'\b(?:Q_GADGET|Q_NAMESPACE|Q_PROPERTY|Q_INVOKABLE|Q_CLASSINFO|Q_ENUMS?|Q_FLAGS?|Q_REVISION|Q_INTERFACES|Q_PLUGIN_METADATA|Q_SIGNAL|Q_SLOT|Q_SIGNALS|Q_SLOTS|QMetaObject|QMetaMethod|QMetaProperty|QMetaClassInfo|SIGNAL|SLOT|signals|emit|Q_EMIT|qobject_cast|qMetaTypeId|qRegisterMetaType|metaObject|qt_metacall|qt_metacast|staticMetaObject|connectSlotsByName|senderSignalIndex|tr)\b',whole):
-        raise ValueError("Qt custom signals, translation or meta-object features need MOC; use ordinary typed connect or lambdas")
-    if not re.search(r'\b(?:Q_OBJECT|slots)\b',whole):return
-    # Do not normalize annotations under macros/conditionals; a plain include
-    # guard is the sole exception, and #pragma once is preferred.
-    for name,source in original.items():
-        guard=re.search(r'^\s*#\s*ifndef\s+([A-Z][A-Z0-9_]*)\s*$',source,re.M)
-        for macro in re.finditer(r'^\s*#\s*(?:define|undef)\b[^\n]*',source,re.M):
-            if not (name=="mainwindow.h" and guard and re.fullmatch(r'\s*#\s*define\s+'+re.escape(guard.group(1))+r'\s*',macro.group())):
-                raise ValueError("Qt annotations under custom macro definitions cannot safely be normalized")
-        if re.search(r'^\s*#\s*(?:if|ifdef|elif|else)\b',source,re.M):
-            raise ValueError("Qt annotations under conditional preprocessing cannot safely be normalized")
-        cleaned=re.sub(r'(?m)^[ \t]*Q_OBJECT[ \t]*\r?$', '', source)
-        cleaned=re.sub(r'(?m)^([ \t]*)(public|protected|private)[ \t]+slots[ \t]*:[ \t]*\r?$',r'\1\2:',cleaned)
-        if re.search(r'\b(?:Q_OBJECT|slots)\b',cleaned):
-            raise ValueError("Qt Q_OBJECT/slots syntax is not a redundant standalone annotation")
-        content[name]=cleaned
+QT_HEADER = "#pragma once\n#include <QMainWindow>\nclass MainWindow final : public QMainWindow {\npublic:\n    explicit MainWindow(QWidget *parent = nullptr);\n};\n"
+QT_WIDGETS = (
+    "QWidget","QVBoxLayout","QHBoxLayout","QGridLayout","QFormLayout",
+    "QLabel","QPushButton","QLineEdit","QTextEdit","QPlainTextEdit",
+    "QSpinBox","QDoubleSpinBox","QComboBox","QCheckBox","QRadioButton",
+    "QSlider","QProgressBar","QListWidget","QTableWidget","QTableWidgetItem",
+    "QGroupBox","QTabWidget","QTimer","QTime","QDate","QDateTime",
+    "QString","QStringList","QMessageBox","QFont","Qt"
+)
+QT_STD = ("memory","algorithm","cmath","vector")
+QT_PREFIX = '#include "mainwindow.h"\n'+"".join("#include <"+h+">\n" for h in (*QT_WIDGETS,*QT_STD)) + "\nMainWindow::MainWindow(QWidget *parent) : QMainWindow(parent) {\n    auto *central = new QWidget(this);\n    auto *layout = new QGridLayout(central);\n    setCentralWidget(central);\n"
+QT_SUFFIX="\n}\n"
+QT_FORBIDDEN=re.compile(r"\b(?:main|class|struct|namespace|Q_OBJECT|Q_GADGET|Q_NAMESPACE|Q_PROPERTY|Q_INVOKABLE|Q_CLASSINFO|Q_ENUMS?|Q_FLAGS?|Q_REVISION|Q_INTERFACES|Q_PLUGIN_METADATA|Q_SIGNAL|Q_SLOT|Q_SIGNALS|Q_SLOTS|QMetaObject|QMetaMethod|SIGNAL|SLOT|signals|slots|emit|Q_EMIT|qobject_cast|metaObject|staticMetaObject|tr|QApplication|QCoreApplication|QGuiApplication|QDesktopServices|QProcess|QFile\w*|QDir\w*|QSettings|QNetwork\w*|QSql\w*|QSerial\w*|QWeb\w*|QThread|QEventLoop|system|popen|_popen|WinExec|ShellExecute\w*|CreateProcess\w*|execv\w*|fork|fopen|freopen|ifstream|ofstream|fstream|filesystem|LoadLibrary\w*|GetProcAddress|terminate|exit|abort|asm|__asm__|reinterpret_cast|delete|goto|setCentralWidget)\b")
+QT_TOKEN=re.compile(r"""//[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'""",re.S)
+def _qt_source(body):
+    """Model only supplies constructor statements, never a file or wrapper."""
+    if not isinstance(body,str) or not body.strip() or len(body)>3000:
+        raise ValueError("Qt constructor_body must contain 1-3000 characters of local widget statements")
+    if re.search(r'\bR"|\x00|[A-Za-z]:[\\/]|https?://',body,re.I):
+        raise ValueError("Qt body cannot use raw strings, local absolute paths or external URLs")
+    code=QT_TOKEN.sub(" ",body)
+    if re.search(r"""["'\\#]|/\*|\*/|//|\?\?|<%|%>|<:|:>|%:|\b__\w+""",code):
+        raise ValueError("Qt body may not contain preprocessing, encoded delimiters or malformed strings")
+    illegal=QT_FORBIDDEN.search(code)
+    if illegal:raise ValueError("Qt body uses unsupported construct: "+illegal.group())
+    stack=[]
+    pairs={")":"(","]":"[","}":"{"}
+    for ch in code:
+        if ch in "([{":stack.append(ch)
+        elif ch in ")]}":
+            if not stack or stack.pop()!=pairs[ch]:
+                raise ValueError("Qt body must stay within its constructor; unbalanced delimiters")
+    if stack:raise ValueError("Qt body has unclosed delimiters")
+    if re.search(r'\[[^\]\n]*&[^\]\n]*\]\s*(?:\(|\{|mutable)',code):
+        raise ValueError("Qt callbacks must capture widgets/state by value, never local references")
+    if not re.search(r'\blayout\s*->\s*add(?:Widget|Layout)\s*\(',code):
+        raise ValueError("Qt body must add visible widgets or a child layout to provided layout")
+    if re.search(r'\b(?:auto|QWidget|QVBoxLayout|QHBoxLayout|QGridLayout|QFormLayout)\s*\*?\s*\b(?:central|layout)\s*[=;(]',code):
+        raise ValueError("Qt body must reuse central/layout variables, not redeclare them")
+    return QT_PREFIX+body.strip()+QT_SUFFIX
+
+def _qt_body(source):
+    return source[len(QT_PREFIX):-len(QT_SUFFIX)] if isinstance(source,str) and source.startswith(QT_PREFIX) and source.endswith(QT_SUFFIX) else ""
+
+def _repair_qt_captures(source,diagnostics):
+    """Repair a proven GCC missing by-value capture for a parent-owned widget.
+
+    No arbitrary compiler-error rewriting, reference captures, guessed
+    variables or extra source paths. Rebuild is mandatory after correction.
+    """
+    body=_qt_body(source)
+    if not body:return None
+    error="\n".join(str(line) for line in diagnostics)
+    names=set(re.findall(r"error: ['‘]([A-Za-z_]\w*)['’] is not captured",error))
+    if not 1<=len(names)<=4:return None
+    masked=QT_TOKEN.sub(lambda m:" "*len(m[0]),body)
+    captures={}
+    for name in sorted(names):
+        word=r"\b"+re.escape(name)+r"\b"
+        candidates=[]
+        for cap in re.finditer(r"\[([ \t]*(?:(?:this|[A-Za-z_]\w*)[ \t]*(?:,[ \t]*(?:this|[A-Za-z_]\w*)[ \t]*)*)?)\]\s*\([^{};]*\)\s*(?:mutable\s*)?\{",masked):
+            existing=[item.strip() for item in cap[1].split(",") if item.strip()]
+            if name in existing:continue
+            # Find this lambda's actual body within balanced trusted constructor.
+            depth=1;pos=cap.end()
+            while pos<len(masked) and depth:
+                if masked[pos]=="{":depth+=1
+                elif masked[pos]=="}":depth-=1
+                pos+=1
+            if depth or not re.search(word,masked[cap.end():pos-1]):continue
+            prefix=masked[:cap.start()]
+            ptr=re.compile(r"\b(?:auto|Q[A-Z]\w*)\s*\*\s*"+re.escape(name)+r"\s*=\s*new\s+(Q[A-Z]\w*)\s*\(([^;]{0,320})\)\s*;")
+            owned=[m for m in ptr.finditer(prefix) if m[1] in QT_WIDGETS and re.search(r"(?:^|,)\s*(?:central|this)\s*$",m[2])]
+            shared=list(re.finditer(r"\bauto\s+"+re.escape(name)+r"\s*=\s*std::make_shared\s*<\s*(?:int|double|bool|long|QString)\s*>\s*\([^;]{0,120}\)\s*;",prefix))
+            if len(owned)+len(shared)!=1:continue
+            candidates.append(cap)
+        if len(candidates)!=1:return None
+        cap=candidates[0];span=(cap.start(1),cap.end(1))
+        captures.setdefault(span,[]).append(name)
+    if not captures:return None
+    for (a,b),missing in sorted(captures.items(),reverse=True):
+        part=body[a:b].strip()
+        body=body[:a]+((part+", ") if part else "")+", ".join(missing)+body[b:]
+    try:return _qt_source(body)
+    except ValueError:return None
+
+
+def _repair_qt_deduced_shared_pointer(source,diagnostics):
+    """Only normalize auto* = std::make_shared when GCC proves that mismatch."""
+    body=_qt_body(source)
+    error="\n".join(str(line) for line in diagnostics)
+    if not body or not re.search(r"unable to deduce ['‘]auto\*['’] from ['‘]std::make_shared<",error):
+        return None
+    masked=QT_TOKEN.sub(lambda m:" "*len(m[0]),body)
+    match=list(re.finditer(r"\bauto\s*(\*)\s*[A-Za-z_]\w*\s*=\s*std::make_shared\s*<\s*(?:int|double|bool|long|QString)\s*>\s*\([^;]{0,120}\)\s*;",masked))
+    # Avoid guessing which ambiguous declaration a diagnostic referred to.
+    if len(match)!=1:return None
+    star=match[0].start(1)
+    try:return _qt_source(body[:star]+body[star+1:])
+    except ValueError:return None
+
+
+def _repair_qt_diagnostics(source,diagnostics):
+    return _repair_qt_deduced_shared_pointer(source,diagnostics) or _repair_qt_captures(source,diagnostics)
+
 
 def _c_structure(name,source,language):
     # Static guard, not a sandbox. No generated code is executed.
@@ -284,6 +368,7 @@ def _fixed(plan):
     if lang=="qt_cpp":
         readme+="\n## 使用方式（需已有 Qt SDK 与 CMake/C++ 工具链）\n- 使用 Qt Creator 打开 CMakeLists.txt，选择已有的 Qt5 或 Qt6 Widgets Kit。\n- 或在已有 Qt CMake 环境手动执行 cmake -S . -B build 与 cmake --build build。\n- 只提供工程模板，未验证本机 SDK、构建及运行结果。\n"
         return {
+           "mainwindow.h":QT_HEADER,
            "main.cpp":'#include <QApplication>\n#include "mainwindow.h"\n\nint main(int argc, char *argv[]) {\n    QApplication app(argc, argv);\n    MainWindow window;\n    window.show();\n    return app.exec();\n}\n',
            "CMakeLists.txt":'cmake_minimum_required(VERSION 3.16)\nproject(ZDeskQtProject LANGUAGES CXX)\nset(CMAKE_CXX_STANDARD 17)\nset(CMAKE_CXX_STANDARD_REQUIRED ON)\nset(CMAKE_CXX_EXTENSIONS OFF)\nfind_package(QT NAMES Qt6 Qt5 REQUIRED COMPONENTS Widgets)\nfind_package(Qt__QT_MAJOR__ REQUIRED COMPONENTS Widgets)\nadd_executable(zdesk_project main.cpp mainwindow.cpp mainwindow.h)\ntarget_link_libraries(zdesk_project PRIVATE Qt__QT_MAJOR__::Widgets)\n'.replace('__QT_MAJOR__',chr(36)+'{QT_VERSION_MAJOR}'),
            "README.md":readme}
@@ -298,7 +383,11 @@ def _fixed(plan):
        "README.md":readme}
 
 def _validate_generated(plan,batch,content):
-    if plan.language=="qt_cpp":_normalize_qt_batch(content)
+    if plan.language=="qt_cpp":
+        source=_qt_source(content["constructor_body"])
+        _c_structure("mainwindow.cpp",source,plan.language)
+        content.clear();content["mainwindow.cpp"]=source
+        return
     for name in batch:
         if name.endswith(".py"):
             tree=_python_tree(name,content[name])
@@ -316,16 +405,12 @@ def _validate_generated(plan,batch,content):
 
 def _cross_file_structure(content):
     if {"mainwindow.h","mainwindow.cpp"}<=set(content):
-        header,source=content["mainwindow.h"],content["mainwindow.cpp"]
-        # A conservative targeted check for conventional member names; the
-        # actual compiler (when explicitly approved) checks full C++ semantics.
-        clean=lambda text:re.sub(r'//[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'', "", text, flags=re.S)
-        header,source=clean(header),clean(source)
-        for member in set(re.findall(r"\bm_[A-Za-z_]\w*\b",source)):
-            if re.search(r"\b"+re.escape(member)+r"\b",header):continue
-            # Allow local m_ variables declared in implementation.
-            if re.search(r"\b(?:[A-Za-z_]\w*(?:::[A-Za-z_]\w*)*)\s*[*&]?\s+"+re.escape(member)+r"\s*(?:[=;{(])",source):continue
-            raise ValueError("mainwindow.cpp member not declared in mainwindow.h: "+member)
+        if content["mainwindow.h"]!=QT_HEADER or not _qt_body(content["mainwindow.cpp"]):
+            raise ValueError("Qt fixed constructor/header changed")
+        code=QT_TOKEN.sub(" ",_qt_body(content["mainwindow.cpp"]))
+        for member in set(re.findall(r"\bm_[A-Za-z_]\w*\b",code)):
+            if not re.search(r"\b[A-Za-z_]\w*(?:::[A-Za-z_]\w*)*\s*[*&]?\s*"+re.escape(member)+r"\s*(?:[=;{(])",code):
+                raise ValueError("Qt body refers to undeclared member "+member+"; declare a local variable instead")
     if not {"app.py","test_app.py"}<=set(content):return
     app=_python_tree("app.py",content["app.py"])
     tests=_python_tree("test_app.py",content["test_app.py"])
@@ -357,7 +442,16 @@ def _request(plan,batch,known,error=""):
         else:prompt+="test_app.py 需使用 unittest，导入真实 app.py 中已有的业务函数，可在标准库环境测试；不要访问真实用户文件或执行 CLI 入口。"
     elif plan.language=="c":prompt+='使用 C11 标准库，#include "app.h"，只定义 int app_run(void) 以及所需业务函数；固定 main.c 会调用 app_run。'
     elif plan.language=="cpp":prompt+='使用 C++17 标准库，#include "app.h"，只定义 int app_run() 及业务函数；固定 main.cpp 会调用 app_run。'
-    else:prompt+='Qt5/Qt6 Widgets, C++17. Generate matching mainwindow.h and mainwindow.cpp together, total under 3000 characters. Use #pragma once, #include <QMainWindow>, class MainWindow : public QMainWindow with public explicit MainWindow(QWidget *parent = nullptr); and any members/methods actually needed. In cpp include "mainwindow.h" and define MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent). Declare every member referenced in cpp in header, use parent-owned widgets and lambda connect. No Q_OBJECT, signals, slots, extra MOC, extra main(), networking/serial/SQL/APIs. Use QStringLiteral or plain text literals rather than tr(); use direct typed connections or lambdas, not SIGNAL/SLOT macros. Do not mention meta-object annotations even in comments. Keep implementation simple and self-contained. Fixed main.cpp constructs MainWindow with no arguments.'
+    else:
+        prompt=("任务功能："+plan.topic+"。仅输出 JSON 对象，唯一键 constructor_body，值为现有构造函数内部 C++ 语句，不是完整文件。"
+                "现有 QWidget* central 和 QGridLayout* layout 已创建；直接使用，不重声明。使用 layout->addWidget(widget,row,col) 或 layout->addWidget(widget)，子布局用 layout->addLayout(child,row,col)。不要对这个网格使用 addStretch。"
+                "实际完成用户功能，不能只摆空控件；用户指定的初始值应真实显示为该值而不是标题。例：auto *label = new QLabel(QStringLiteral(\"0\"), central); layout->addWidget(label,0,0); "
+                "按钮用 connect(button, &QPushButton::clicked, this, [=]() { /* logic */ }); "
+                "局部控件指针按值捕获；持久数字状态用 auto state = std::make_shared<int>(0); 然后按值捕获 state 并操作 *state。"
+                "不要引用捕获、成员变量、头文件、预处理、main、类或构造函数定义、额外文件、系统/网络/磁盘操作、元对象或字符串信号槽。"
+                "Qt5/Qt6 Widgets、C++17。允许组件（已包含头文件）："+", ".join(QT_WIDGETS)+"；标准 memory/algorithm/cmath/vector。"
+                "只输出所需 UI+功能代码，尽量1000-2000字符，最多3000。")
+
     if error:prompt+="\n上一轮校验未通过，请修正下面诊断而不增删文件或接口："+str(error)[:500]
     # Source is fixed public template context and previous generated source,
     # never a user directory or private data. Test batch sees actual app code.
@@ -370,6 +464,9 @@ def _request(plan,batch,known,error=""):
                 signatures.append("def "+n.name+"("+ast.unparse(n.args)+")："+(ast.get_docstring(n) or "")[:200])
             elif isinstance(n,ast.ClassDef):signatures.append("class "+n.name)
         context["app.py"]="仅供生成测试的实际顶层接口摘要（不是可改写代码）：\n"+"\n".join(signatures)[:1900]+"\n实现开头摘录：\n"+actual[:1200]
+    if error and plan.language=="qt_cpp":
+        body=_qt_body(known.get("mainwindow.cpp"))
+        if body:context["previous_constructor_body"]=body
     if error:
         for name in batch:
             if name in known:context[name]=known[name]
@@ -384,8 +481,13 @@ def _verification(plan,content,cancelled,allow_compiler=False):
         return {"status":"verified" if plan.language=="python" else "unavailable",
                 "level":"python_syntax" if plan.language=="python" else "static_only",
                 "diagnostics":("可选开发验证器未安装，未执行编译检查。",)}
-    check=dev_verify_local.validate(plan.language,content,cancelled=cancelled,allow_compiler=allow_compiler)
-    return {"status":check.status,"level":check.level,"diagnostics":tuple(check.diagnostics)}
+    kwargs={"cancelled":cancelled,"allow_compiler":allow_compiler}
+    if allow_compiler and plan.build_compiler:kwargs["build"]=True
+    check=dev_verify_local.validate(plan.language,content,**kwargs)
+    result={"status":check.status,"level":check.level,"diagnostics":tuple(check.diagnostics)}
+    artifact=getattr(check,"artifact_sha256",None)
+    if artifact:result["artifact_sha256"]=artifact
+    return result
 
 def _dir_stat(path):
     st=Path(path).stat()
@@ -422,7 +524,7 @@ def run(plan,generate,progress=lambda _:None,cancelled=lambda:False,*,generate_j
                 progress("本地校验未通过，修复本批内容一次")
 
     for batch in batches:
-        progress("生成固定文件内容："+", ".join(batch))
+        progress("生成 Qt 窗口交互逻辑" if plan.language=="qt_cpp" else "生成固定文件内容："+", ".join(batch))
         obj=generate_batch(batch)
         if obj is None:return cancelled_result()
         content.update(obj)
@@ -434,6 +536,20 @@ def run(plan,generate,progress=lambda _:None,cancelled=lambda:False,*,generate_j
         verification=_verification(plan,content,cancelled,allow_compiler=allow_compiler)
     except ValueError as exc:
         verification={"status":"failed","level":"static_only","diagnostics":(str(exc),)}
+    if cancelled() or verification["status"]=="cancelled":return cancelled_result()
+    repair_budget=3
+    def fix_known_diagnostics(v):
+        nonlocal repair_budget
+        while v["status"]=="failed" and plan.language=="qt_cpp" and allow_compiler and repair_budget>0 and not cancelled():
+            repaired=_repair_qt_diagnostics(content.get("mainwindow.cpp",""),v["diagnostics"])
+            if repaired is None or repaired==content["mainwindow.cpp"]:break
+            repair_budget-=1
+            progress("按真实编译诊断修复已确认的 Qt 局部类型或值捕获问题；重新编译核验")
+            _c_structure("mainwindow.cpp",repaired,plan.language)
+            content["mainwindow.cpp"]=repaired
+            v=_verification(plan,content,cancelled,allow_compiler=allow_compiler)
+        return v
+    verification=fix_known_diagnostics(verification)
     if cancelled() or verification["status"]=="cancelled":return cancelled_result()
     if verification["status"]=="failed":
         progress("工程跨文件静态检查未通过，按校验回执修正生成文件一次")
@@ -448,8 +564,9 @@ def run(plan,generate,progress=lambda _:None,cancelled=lambda:False,*,generate_j
             _validate_generated(plan,batch,obj);content.update(obj)
         _cross_file_structure(content)
         verification=_verification(plan,content,cancelled,allow_compiler=allow_compiler)
+        verification=fix_known_diagnostics(verification)
         if cancelled() or verification["status"]=="cancelled":return cancelled_result()
-        if verification["status"]=="failed":raise ValueError("工程静态检查修复后仍失败，未创建任何目录或文件。")
+        if verification["status"]=="failed":raise ValueError("工程"+("完整编译链接" if plan.build_compiler else "静态检查")+"修复后仍失败，未创建任何目录或文件："+("；".join(verification["diagnostics"])[:450]))
     _preflight(plan)
     for path in (*plan.directories,*plan.files):permissions.require(path,"create")
     if cancelled():return cancelled_result()
@@ -484,14 +601,18 @@ def run(plan,generate,progress=lambda _:None,cancelled=lambda:False,*,generate_j
             if path.read_bytes()!=data or _dir_stat(root)!=root_id:raise OSError("回读内容或目录不一致："+path.name)
     except (OSError,ValueError,RuntimeError) as exc:
         return partial("工程未完整创建："+str(exc)+"；不自动覆盖或删除已经创建的内容。")
-    if verification["level"]=="python_syntax" and verification["status"]=="verified":
+    if verification["status"]=="verified" and verification["level"]=="native_build":
+        check_info="源码通过已授权的本地完整编译、链接检查；隔离产物已核验及清理，未运行程序。"
+    elif verification["level"]=="python_syntax" and verification["status"]=="verified":
         check_info="Python 源码通过静态语法校验，未运行代码或测试。"
     elif verification["status"]=="verified" and verification["level"]=="compiler_syntax":
         check_info="源码通过已授权的编译器仅语法检查；未进行链接、完整构建或运行。"
     else:
         check_info="固定工程清单、结构及写入回读已核验；未进行 C/C++/Qt 实际编译或运行检查。"
         if plan.verify_compiler:
-            check_info+=" 明确请求的静态编译检查未能完成："+(" / ".join(verification["diagnostics"])[:600] or "未授权或没有可信工具链。")
+            check_info+=" 明确请求的编译/构建检查未能完成："+(" / ".join(verification["diagnostics"])[:600] or "未授权或没有可信工具链。")
+    if plan.build_compiler and verification["level"]!="native_build":
+        check_info+=" 完整构建未获验证。"
     return {"verified":True,"created":created,"created_directories":dirs,"verification":verification,
             "message":"已新建并回读验证 "+LANGUAGE_NAMES[plan.language]+" 工程："+str(root)+"\n"+check_info+
                       "\n已创建文件 "+str(len(created))+" 个，未运行代码。"}

@@ -7,6 +7,7 @@ import screen_local as screen
 import task_local as tasks
 import status_agent
 import input_controls
+from mission_local import AI_CONTROL
 
 ROOT=permissions.state_root()
 STORE=ROOT/"visual_skills.json"
@@ -32,6 +33,7 @@ def request(text):
     if status_agent.requested(s):return s
     if re.match(r"^(?:双击|右键(?:点击|单击)?|拖动|拖拽|移动鼠标|按下|按住)",s):return s
     if tasks.read_only_question(text):return None
+    if state_intent(s):return s
     if m and 1<=len(s)<=1000:return s
     return None
 
@@ -375,6 +377,93 @@ def explicit_input(goal,targets):
         return {"action":"key_hold","keys":[hold[1].lower()],"duration_ms":int(hold[2]),"reason":"用户指定限时按键","_explicit":True}
     return None
 
+# Native state actions intentionally express only a single exact named control.
+# Changes with potentially durable/security/account/AI effects are not simulated.
+STATE_RISK=re.compile(r"安全|防火墙|隐私|加密|密钥|证书|代理|网络|远程|同步|云端|云同步|云盘|备份|恢复|重置|默认设置|自动保存|保存|文件|文档|更新|推送|通知权限|定位权限|摄像头|麦克风|录音|录屏|注册|订阅|广告|启动项|开机|重启|关机|支付|收款|security|firewall|privacy|encrypt|credential|certificate|proxy|network|remote|sync|cloud|backup|restore|reset|autosave|save|file|document|update|subscription|billing|startup|reboot|shutdown|camera|microphone|recording",re.I)
+
+
+def state_risky(text):
+    text=str(text or "")
+    return risky(text) or bool(STATE_RISK.search(text) or AI_CONTROL.search(text) or permissions.FILE_MUTATION.search(text))
+
+
+def state_intent(goal):
+    """Parse a literal state request, not a generic open/close/application command."""
+    raw=tasks.command_text(goal).strip().rstrip("。！!")
+    raw=re.sub(r"^(?:请帮我|帮我|请)\s*","",raw)
+    op=desired=label=None;roles=()
+    toggle_roles=("CheckBox","ToggleButton","Button")
+    m=re.fullmatch(r"(取消勾选|取消选中|勾选)\s*(.*)",raw)
+    if m:
+        op="toggle";desired="Off" if m[1].startswith("取消") else "On";label=m[2]
+        label=re.sub(r"^(?:复选框|开关)\s*|\s*(?:复选框|开关)$","",label);roles=toggle_roles
+    if op is None:
+        m=re.fullmatch(r"(启用|开启|打开|禁用|关闭)\s*(?:(复选框|开关)\s*(.*)|(.*)\s*(复选框|开关))",raw)
+        if m:
+            op="toggle";desired="On" if m[1] in ("启用","开启","打开") else "Off";label=m[3] if m[2] else m[4];roles=toggle_roles
+    if op is None:
+        m=re.fullmatch(r"(?:选择|选中|切换到)\s*(?:(标签页|选项卡|单选项|单选按钮|单选框|列表项)\s*(.*)|(.*)\s*(标签页|选项卡|单选项|单选按钮|单选框|列表项))",raw)
+        if m:
+            role=m[1] or m[4];label=m[2] if m[1] else m[3];op="select";desired=True
+            roles=("TabItem",) if role in ("标签页","选项卡") else ("RadioButton",) if role.startswith("单选") else ("ListItem","DataItem")
+    if op is None:
+        m=re.fullmatch(r"(展开|折叠|收起)\s*(.*)",raw)
+        if m:
+            op="expand";desired="Expanded" if m[1]=="展开" else "Collapsed";label=m[2]
+            label=re.sub(r"^(?:菜单|树项|分组)\s*|\s*(?:菜单|树项|分组)$","",label)
+            roles=("TreeItem","MenuItem","ComboBox","Button","SplitButton","Group")
+    if op is None:
+        if re.match(r"^(?:启用|开启|打开|禁用|关闭|选择|选中|切换到)",raw) and re.search(r"复选框|开关|标签页|选项卡|单选项|单选按钮|单选框|列表项",raw):
+            return {"error":"原生状态操作需单个控件和明确状态，禁止扩展为复合任务。"}
+        return None
+    label=str(label or "").strip(" “ ” ‘ ’ \"'")
+    if not 1<=len(label)<=60 or re.search(r"[，,；;。！？?]|然后|接着|再点击|并且|并输入|以及|或者|不要|别|之后|同时",label):
+        return {"error":"原生状态操作只能指定一个明确控件名和目标状态，不能猜测或执行复合指令。"}
+    if state_risky(label):return {"error":"此控件涉及敏感、文件、账户、网络或第三方AI操作，禁止模拟改变状态。"}
+    return {"label":label,"operation":op,"desired":desired,"roles":roles}
+
+
+def _state_candidate(intent,targets):
+    if not intent or intent.get("error"):return None
+    label=screen.canonical(intent["label"])
+    # Require actual Name, not HelpText, a guessed graphic, or OCR.
+    named=[t for t in targets if t.get("source")=="uia" and screen.canonical(t.get("native_name",""))==label
+           and screen.canonical(t.get("text",""))==label and t.get("role") in intent["roles"]]
+    if len(named)!=1:return None
+    t=named[0]
+    if screen.state_value(t,intent["operation"]) is None or any(state_risky(t.get(k,"")) for k in ("text","native_name","automation_id","class_name")):return None
+    # A separately located duplicate label, or a sensitive overlapping target,
+    # makes the requested control ambiguous even if the UIA role is plausible.
+    if any(u is not t and screen.canonical(u.get("text",""))==label and not screen.same_observed_control(t,u)
+           for u in targets):return None
+    if any(u is not t and screen.overlapping_rect(t["rect"],u["rect"]) and any(state_risky(u.get(k,"")) for k in ("text","native_name","automation_id"))
+           and u.get("role") in screen.INTERACTIVE for u in targets):return None
+    return t
+
+
+def native_state_plan(goal,targets,session=None):
+    intent=state_intent(goal)
+    if not intent:return None
+    if intent.get("error"):return {"action":"error","reason":intent["error"]}
+    if session and (session.pending is not None or any(t.get("action")=="native_state" for t in session.trace)):
+        return {"action":"error","reason":"此原生状态操作已经派发过，必须验证结果，禁止重复操作。"}
+    hit=_state_candidate(intent,targets)
+    if not hit:return {"action":"error","reason":"未找到唯一具备真实原生状态的目标控件；不会猜测、点击或改变其他设置。"}
+    operation,desired=intent["operation"],intent["desired"]
+    already=screen.state_value(hit,operation)==desired
+    return {"action":"native_state_already" if already else "native_state","target":hit["id"],
+            "state_op":operation,"desired_state":desired,"evidence":hit,
+            "reason":"真实原生控件已处于目标状态，需独立回读" if already else "明确目标与实际原生控件状态匹配，仅派发一次"}
+
+
+def state_readback(goal,before,fresh_targets):
+    intent=state_intent(goal)
+    if not intent or intent.get("error"):return None
+    hit=_state_candidate(intent,fresh_targets)
+    if not hit:return None
+    return screen.state_readback(before,[hit],intent["operation"],intent["desired"])
+
+
 def seek_intent(goal):
     """One literal target. Compound/risky goals must use explicit planning/review."""
     raw=tasks.command_text(goal).strip()
@@ -440,6 +529,16 @@ def seek_navigation(goal,targets,session):
 
 
 def action_policy(result,targets,box,goal,vision=False):
+    # The model schema never exposes native_state. Even an internal request
+    # must be regenerated from the current explicit user intent/actual UIA.
+    intent=state_intent(goal)
+    if intent:
+        plan=native_state_plan(goal,targets)
+        if not plan or plan.get("action")!="native_state" or result.get("action")!="native_state" or any(plan.get(k)!=result.get(k) for k in ("target","state_op","desired_state")):
+            raise ValueError("原生状态操作未通过当前明确指令和控件证据复验，拒绝回退点击")
+        return plan
+    if result.get("action") in ("native_state","native_state_already"):
+        raise ValueError("用户未明确指定原生控件状态，拒绝执行")
     action=screen.resolve_action(result,targets,box,vision=vision)
     if action.get("unverified_coordinates"):
         raise ValueError("没有当前画面中的实际目标区域，拒绝模型猜测坐标；请指定可见控件或区域")
@@ -538,6 +637,11 @@ class Session:
                 # requested direction is evidence of this navigation action.
                 nav_changed=changed=screen.scroll_progress(step["scroll_before"],targets,step["scroll_amount"])
                 focus_changed=False
+            if step.get("native_state_before"):
+                proof=state_readback(self.goal,step["native_state_before"],targets)
+                nav_changed=changed=proof is not None
+                focus_changed=False
+                step["native_state_verified"]=changed
             if settle and not changed and step["settle_reads"]<MAX_SETTLE_READS:
                 step["settle_reads"]+=1
                 self.observation_pending=True
@@ -566,12 +670,13 @@ class Session:
         # Labels and action kind, not capture-local IDs or replayed coordinates.
         # Keep exact inputs private by hashing in memory, never logging text.
         evidence=action.get("evidence",{})
-        native_id=evidence.get("runtime_id",[]) if action.get("native_scroll") else []
-        return _hash([action.get("action"),canonical(evidence.get("text","")),canonical(action.get("destination_evidence",{}).get("text","")),action.get("keys",[]),action.get("amount"),action.get("duration_ms"),action.get("text",""),native_id])
+        native_id=evidence.get("runtime_id",[]) if action.get("native_scroll") or action.get("action")=="native_state" else []
+        return _hash([action.get("action"),canonical(evidence.get("text","")),canonical(action.get("destination_evidence",{}).get("text","")),action.get("keys",[]),action.get("amount"),action.get("duration_ms"),action.get("text",""),native_id,action.get("state_op"),action.get("desired_state")])
     def can_attempt(self,action,state=None):
         state=self.last_state if state is None else state
         label=canonical(action.get("evidence",{}).get("text",action.get("action","")))
         key=(state,self._signature(action))
+        if action.get("action")=="native_state" and any(t.get("action")=="native_state" for t in self.trace):return False
         if action.get("native_scroll"):
             prior=[t for t in self.trace if t.get("scroll_before")]
             if len(prior)>=MAX_SEEK_PAGES or any(not t.get("changed") and screen.same_native_identity(t["scroll_before"],action.get("evidence",{})) for t in prior):
@@ -595,6 +700,12 @@ class Session:
             self.pending["scroll_before"]={k:evidence[k] for k in fields if k in evidence}
             self.pending["scroll_amount"]=action.get("amount")
             self.pending["native_seek"]=bool(action.get("_native_seek"))
+        if action.get("action")=="native_state":
+            evidence=action["evidence"]
+            keys=("source","role","runtime_id","native_role","native_name","text","label_origin","class_name","process_id","automation_id","rect","clipped","selected","toggle_state","expand_state")
+            self.pending["native_state_before"]={k:evidence[k] for k in keys if k in evidence}
+            self.pending["state_op"]=action["state_op"]
+            self.pending["desired_state"]=action["desired_state"]
         self.dispatched+=1
         if action.get("_learned"):self.cached+=1
     def done(self):

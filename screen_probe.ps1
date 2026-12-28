@@ -73,7 +73,29 @@ public static class ZDeskForeground {
             if ([ZDeskForeground]::GetForegroundWindow() -ne $hwnd) {throw 'Foreground window changed just before action'}
             $answer.dispatched=$true
             $pattern.Scroll([Windows.Automation.ScrollAmount]::NoAmount,$move)
+        } elseif ($want.operation -in @('toggle','select','expand')) {
+            if ($want.label_origin -ne 'name' -or -not $name) {throw 'Native state target has no exact accessible name'}
+            if ($want.operation -eq 'toggle') {
+                if (-not $match.TryGetCurrentPattern([Windows.Automation.TogglePattern]::Pattern,[ref]$pattern)) {throw 'Control no longer supports TogglePattern'}
+                $actual=[string]$pattern.Current.ToggleState
+                if ($actual -notin @('On','Off') -or $want.desired_state -notin @('On','Off') -or $actual -cne [string]$want.expected_state -or $actual -ceq [string]$want.desired_state) {throw 'Toggle state changed, indeterminate or already satisfied; no action'}
+            } elseif ($want.operation -eq 'select') {
+                if (-not $match.TryGetCurrentPattern([Windows.Automation.SelectionItemPattern]::Pattern,[ref]$pattern)) {throw 'Control no longer supports SelectionItemPattern'}
+                $actual=[bool]$pattern.Current.IsSelected
+                if ($want.expected_state -isnot [bool] -or $want.desired_state -isnot [bool] -or -not $want.desired_state -or $actual -ne $want.expected_state -or $actual) {throw 'Selection state changed or already satisfied; no action'}
+            } else {
+                if (-not $match.TryGetCurrentPattern([Windows.Automation.ExpandCollapsePattern]::Pattern,[ref]$pattern)) {throw 'Control no longer supports ExpandCollapsePattern'}
+                $actual=[string]$pattern.Current.ExpandCollapseState
+                if ($actual -notin @('Expanded','Collapsed') -or $want.desired_state -notin @('Expanded','Collapsed') -or $actual -cne [string]$want.expected_state -or $actual -ceq [string]$want.desired_state) {throw 'Expand/collapse state changed or unavailable; no action'}
+            }
+            if ([ZDeskForeground]::GetForegroundWindow() -ne $hwnd) {throw 'Foreground window changed just before action'}
+            $answer.dispatched=$true
+            if ($want.operation -eq 'toggle') {$pattern.Toggle()}
+            elseif ($want.operation -eq 'select') {$pattern.Select()}
+            elseif ($want.desired_state -eq 'Expanded') {$pattern.Expand()}
+            else {$pattern.Collapse()}
         } else {
+            if ($want.operation -and $want.operation -ne 'invoke') {throw 'Unknown native operation'}
             if (-not $match.TryGetCurrentPattern([Windows.Automation.InvokePattern]::Pattern,[ref]$pattern)) {throw 'Control no longer supports native InvokePattern'}
             if ([ZDeskForeground]::GetForegroundWindow() -ne $hwnd) { throw 'Foreground window changed just before action' }
             $answer.dispatched=$true
@@ -97,7 +119,7 @@ try {
         if ($null -ne $root) { $queue.Enqueue($root) }
         $seen = 0
         $timer = [Diagnostics.Stopwatch]::StartNew()
-        $controls = @('Button','MenuItem','Edit','ComboBox','CheckBox','RadioButton','Hyperlink','TabItem','TreeItem','ListItem','DataItem','Text','Document','SplitButton','Slider','Spinner','ToggleButton')
+        $controls = @('Button','MenuItem','Edit','ComboBox','CheckBox','RadioButton','Hyperlink','TabItem','TreeItem','ListItem','DataItem','Text','Document','SplitButton','Slider','Spinner','ToggleButton','Group')
         while ($queue.Count -gt 0 -and $seen -lt 650 -and $uia.Count -lt 140 -and $timer.ElapsedMilliseconds -lt 1800) {
             $e = $queue.Dequeue(); $seen++
             try {
@@ -116,6 +138,7 @@ try {
                             if ($e.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern,[ref]$pattern)) { $role='Button' }
                             elseif ($e.TryGetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern,[ref]$pattern)) { $role='ToggleButton' }
                             elseif ($e.TryGetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern,[ref]$pattern)) { $role='ListItem' }
+                            elseif ($e.TryGetCurrentPattern([System.Windows.Automation.ExpandCollapsePattern]::Pattern,[ref]$pattern)) { $role='TreeItem' }
                         } catch {}
                     }
                 }
@@ -129,8 +152,12 @@ try {
                         }
                     } catch {}
                 }
+                $groupActionable=$false
+                if ($role -eq 'Group' -and -not $scrollV) {
+                    try {$gp=$null;$groupActionable=$e.TryGetCurrentPattern([Windows.Automation.ExpandCollapsePattern]::Pattern,[ref]$gp)} catch {}
+                }
                 $name = ([string]$c.Name).Trim()
-                if (($controls -contains $role -or $scrollV) -and -not $c.IsOffscreen -and -not $c.IsPassword -and $c.IsEnabled) {
+                if (($controls -contains $role -or $scrollV) -and ($role -ne 'Group' -or $groupActionable -or $scrollV) -and -not $c.IsOffscreen -and -not $c.IsPassword -and $c.IsEnabled) {
                     $label=$name.Trim();$origin='name'
                     if (-not $label -and $role -notin @('Text','Document','Edit')) {
                         try { $help=([string]$c.HelpText).Trim() } catch { $help='' }

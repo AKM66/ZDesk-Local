@@ -79,4 +79,48 @@ class DevVerifyTests(unittest.TestCase):
             self.assertNotIn("CPATH",env);self.assertNotIn("GCC_EXEC_PREFIX",env);self.assertNotIn("COMPILER_PATH",env)
             self.assertTrue(env["TEMP"].startswith("E:"))
 
+
+class NativeBuildTests(unittest.TestCase):
+    def test_explicit_build_requires_compiler_approval(self):
+        with patch.object(d,"_discover") as discover:
+            r=d.validate("c",{"main.c":"int main(void){return 0;}"},manifest=("main.c",),build=True)
+            self.assertEqual(r.status,"unavailable");self.assertFalse(r.verified)
+            discover.assert_not_called()
+    def test_python_build_never_masquerades_as_run(self):
+        r=d.validate("python",{"main.py":"raise RuntimeError('must not execute')","README.md":"fixture"},build=True,allow_compiler=True)
+        self.assertEqual(r.status,"unavailable");self.assertEqual(r.level,"python_syntax");self.assertFalse(r.verified)
+    def test_compiler_attributes_and_macro_payloads_blocked_before_native_build(self):
+        snippets=[
+            '__attribute__((section(".x\\n.incbin secret"))) int x;',
+            '__declspec(dllexport) int x;',
+            '[[gnu::section(".fixture")]] int x;',
+            '#define EXTERNAL_HEADER "C:/secret.txt"\nint x;',
+            '#define __GNUC__ 1\nint x;',
+            '#define QT_WIDGETS_LIB 0\nint x;',
+            '#undef WIN32\nint x;',
+        ]
+        with patch.object(d,"_discover") as discover:
+            for snippet in snippets:
+                r=d.validate("c",{"main.c":snippet},manifest=("main.c",),build=True,allow_compiler=True)
+                self.assertEqual(r.status,"failed",r)
+            discover.assert_not_called()
+    def test_build_link_argv_uses_fixed_output_and_import_libraries(self):
+        root=Path("D:/Qt/Tools/mingw1510_64");sdk=Path("D:/Qt/6.12.1/mingw_64")
+        chain=d.Toolchain(root,root/"bin/g++.exe",(root/"include",),sdk)
+        libs=tuple(sdk/"lib"/x for x in ("libQt6Widgets.a","libQt6Gui.a","libQt6Core.a"))
+        with patch.object(d,"_link_tools",return_value=((root/"libexec",root/"bin"),libs)):
+            argv=d._build_argv(chain,"qt_cpp",("main.cpp","mainwindow.cpp","mainwindow.h"),Path("E:/zd/.zdesk-state/tmp/fixture"))
+        self.assertNotIn("-fsyntax-only",argv);self.assertIn("-fno-lto",argv)
+        self.assertEqual(argv[argv.index("-o")+1],"./"+d.ARTIFACT_NAME)
+        self.assertIn("./main.cpp",argv);self.assertIn("./mainwindow.cpp",argv)
+        self.assertNotIn("./mainwindow.h",argv)
+        self.assertEqual(argv[-5:],["-x","none",*map(str,libs)])
+    def test_native_verified_requires_artifact_hash_and_size(self):
+        self.assertFalse(d.Verification("verified","native_build").verified)
+        self.assertFalse(d.Verification("verified","native_build",artifact_sha256="a"*64).verified)
+        self.assertFalse(d.Verification("verified","native_build",artifact_sha256="z"*64,artifact_size=4096).verified)
+        self.assertTrue(d.Verification("verified","native_build",artifact_sha256="a"*64,artifact_size=4096).verified)
+    def test_missing_native_artifact_is_not_success(self):
+        with patch.object(d,"_ordinary",return_value=False),patch.object(d.permissions,"require_internal"):
+            with self.assertRaises(ValueError):d._artifact(Path("E:/zd/.zdesk-state/tmp/nonexistent-build"))
 if __name__=="__main__":unittest.main()

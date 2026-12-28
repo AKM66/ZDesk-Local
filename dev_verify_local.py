@@ -1,12 +1,14 @@
-"""Fail-closed, local syntax validation for fixed generated project manifests.
+"""Fail-closed, local syntax/build validation for approved project manifests.
 
-No source execution, builds, scripts, links, packages, or model-supplied argv.
+No generated program execution, build scripts, packages, or model-supplied argv.
 Compiler verification supports the installed Qt MinGW layout; unknown
 toolchains are deliberately not launched. Only trusted installed standard/Qt
 headers and explicitly supplied project headers may be included.
 """
 from __future__ import annotations
 import ctypes
+import hashlib
+import struct
 from ctypes import wintypes
 from dataclasses import dataclass
 import os
@@ -31,6 +33,9 @@ MANIFESTS={
 MAX_FILE=96*1024
 MAX_TOTAL=256*1024
 MAX_DIAGNOSTIC=8192
+MAX_ARTIFACT=64*1024*1024
+MAX_WORKSPACE=96*1024*1024
+ARTIFACT_NAME='zdesk-verified-build.exe'
 TARGET="x86_64-w64-mingw32"
 C_HEADERS=frozenset("""
 assert.h ctype.h errno.h float.h inttypes.h iso646.h limits.h locale.h math.h
@@ -80,9 +85,14 @@ class Verification:
     level:str
     diagnostics:tuple[str,...]=()
     tool:str=""
+    artifact_sha256:str=""
+    artifact_size:int=0
     @property
     def verified(self):
-        return self.status=="verified" and self.level in ("python_syntax","compiler_syntax")
+        if self.status!="verified":return False
+        if self.level in ("python_syntax","compiler_syntax"):return True
+        return (self.level=="native_build" and self.artifact_size>0
+                and re.fullmatch(r"[a-f0-9]{64}",self.artifact_sha256) is not None)
 
 @dataclass(frozen=True)
 class Toolchain:
@@ -184,10 +194,15 @@ _IDENTIFIER=r"[A-Za-z_][A-Za-z0-9_]*"
 _LITERAL=r'(?:[+-]?(?:0[xX][0-9a-fA-F]+|[0-9]+(?:\.[0-9]+)?)(?:[uUlLfF]{0,3})|true|false|"(?:[^"\\\n]|\\.){0,120}"|\'(?:[^\'\\\n]|\\.)\')'
 _BANNED_CODE=re.compile(r"\b(?:__has_include(?:_next)?|__has_embed|__has_feature|__has_extension|_Pragma|__pragma|asm|__asm|__asm__)\b|##|\\")
 _INCLUDE_RE=re.compile(r'^\s*#\s*include\s*(?:<([A-Za-z0-9_./]+)>|"([^"\r\n]+)")\s*$')
-def _preprocessor(source,known_headers,allowed_headers,source_name=None,quote_dirs=()):
+def _preprocessor(source,known_headers,allowed_headers,source_name=None,quote_dirs=(),*,build=False):
     clean,masked=_cpp_views(source)
     if _BANNED_CODE.search(masked):
         raise ValueError("拒绝 include 探测、内联汇编、动态 pragma、标记拼接或转义标识符")
+    # Native code generation introduces the assembler/linker, so reject
+    # source-level compiler/section/symbol extensions and custom attributes.
+    # Trusted installed standard/Qt header contents are not model input.
+    if build and re.search(r"\b(?:__attribute(?:__)?|__declspec(?:__)?|__extension__|__builtin_[A-Za-z0-9_]+)\b|\[\s*\[",masked):
+        raise ValueError("完整编译拒绝源代码自定义编译器属性、节/符号扩展及内部 builtin")
     used=[]
     for line,mask in zip(clean.split("\n"),masked.split("\n")):
         if "#" not in mask:continue
@@ -210,9 +225,18 @@ def _preprocessor(source,known_headers,allowed_headers,source_name=None,quote_di
         # bounded conditional expressions. No computed include, #embed,
         # #include_next, #line, arbitrary pragma or function-like macros.
         if re.fullmatch(r"\s*#\s*pragma\s+once\s*",line):continue
-        if re.fullmatch(r"\s*#\s*(?:ifdef|ifndef|undef)\s+"+_IDENTIFIER+r"\s*",line):continue
+        conditional=re.fullmatch(r"\s*#\s*(ifdef|ifndef|undef)\s+("+_IDENTIFIER+r")\s*",line)
+        if conditional:
+            if build and conditional.group(1)=="undef":raise ValueError("完整编译不允许取消已安装头文件或工具链宏")
+            continue
         if re.fullmatch(r"\s*#\s*(?:else|endif)\s*",line):continue
-        if re.fullmatch(r"\s*#\s*define\s+"+_IDENTIFIER+r"(?:\s+"+_LITERAL+r")?\s*",line):continue
+        macro=re.fullmatch(r"\s*#\s*define\s+("+_IDENTIFIER+r")(?:\s+("+_LITERAL+r"))?\s*",line)
+        if macro:
+            name,value=macro.groups()
+            if build and (name.upper().startswith(("_","QT","Q_","WIN32","WIN64","MINGW","GCC","STD"))
+                          or (value and value.startswith(('"',"'")))):
+                raise ValueError("完整编译仅允许普通本地数字/布尔宏及头文件保护宏；拒绝字符串与保留编译器/SDK宏")
+            continue
         if re.fullmatch(r"\s*#\s*(?:if|elif)\s+[A-Za-z0-9_ \t()!<>=&|+\-*/%]{1,160}\s*",line):
             continue
         raise ValueError("预处理指令超出安全白名单： "+line.strip()[:100])
@@ -325,6 +349,115 @@ def _argv(toolchain,language,files,work=None,quote_dirs=()):
     # response file, linker input, model flag, shell, CMake or generator.
     return argv+["./"+name for name in files]
 
+
+def _link_tools(toolchain,language):
+    """Resolve fixed installed toolchain components before any link dispatch."""
+    root=toolchain.root
+    target_bin=root/TARGET/"bin"
+    libexec=root/"libexec"/"gcc"/TARGET
+    if not _ordinary(libexec,directory=True) or not _ordinary(target_bin,directory=True):
+        raise ValueError("可信 MinGW 链接工具目录缺失")
+    versions=[x for x in libexec.iterdir() if re.fullmatch(r"\d+\.\d+\.\d+",x.name)]
+    if len(versions)!=1:raise ValueError("MinGW 链接驱动版本不唯一")
+    internal=versions[0]
+    gcclib=root/"lib"/"gcc"/TARGET/internal.name
+    tool_bin=root/"bin"
+    for exe in (internal/"collect2.exe",tool_bin/"as.exe",tool_bin/"ld.exe",
+                tool_bin/"ld.bfd.exe",target_bin/"as.exe",target_bin/"ld.exe",target_bin/"ld.bfd.exe"):
+        if not _ordinary(exe):raise ValueError("可信 MinGW 安装缺少固定汇编/链接组件")
+    # Implicit CRT and runtime import libraries are selected by this trusted
+    # driver's own specs. Never accept an object/archive or library path from
+    # project files or a model response.
+    target_lib=root/TARGET/"lib"
+    if not _trusted_dirs((gcclib,target_lib)):
+        raise ValueError("MinGW 运行时库目录不可信")
+    for required in (target_lib/"crt2.o",gcclib/"crtbegin.o",gcclib/"crtend.o",gcclib/"libgcc.a"):
+        if not _ordinary(required):raise ValueError("可信 MinGW 安装缺少固定 CRT/runtime")
+    if language!="c" and not _ordinary(gcclib/"libstdc++.a"):
+        # Qt distributions can place libstdc++ in the target library dir.
+        if not _ordinary(target_lib/"libstdc++.a"):raise ValueError("本地 C++ 标准运行库缺失")
+    libraries=()
+    if language=="qt_cpp":
+        sdk=toolchain.qt_root
+        if sdk is None:raise ValueError("Qt SDK 未验证，无法链接 Qt Widgets")
+        lib=sdk/"lib"
+        if not _ordinary(lib,directory=True):raise ValueError("Qt import library 目录不可信")
+        libraries=tuple(lib/name for name in ("libQt6Widgets.a","libQt6Gui.a","libQt6Core.a"))
+        if not all(_ordinary(x) for x in libraries):raise ValueError("Qt6 Widgets/Gui/Core import libraries 不完整")
+    return (internal,target_bin),libraries
+
+def _build_argv(toolchain,language,files,work,quote_dirs=()):
+    """Fixed compiler driver + fixed C/C++ files + fixed linker output.
+
+    No CMake/qmake/make/moc/scripts, custom linker flags, linker scripts,
+    response files, user-provided objects or library search paths.
+    """
+    prefixes,libraries=_link_tools(toolchain,language)
+    suffixes={".c"} if language=="c" else {".cpp",".cc",".cxx"}
+    translation_units=[name for name in files if PurePosixPath(name).suffix.lower() in suffixes]
+    if not translation_units:raise ValueError("仅有头文件，不能完整编译链接可执行程序")
+    argv=_argv(toolchain,language,translation_units,work,quote_dirs)
+    argv.remove("-fsyntax-only")
+    # The fixed -x language applies to sources. Reset to none before import
+    # libraries so the driver will not interpret an archive as C++ text.
+    first_source=len(argv)-len(translation_units)
+    opts=["-O0","-g0","-fno-lto","-fuse-ld=bfd","-Wl,--no-insert-timestamp","-o","./"+ARTIFACT_NAME]
+    for prefix in prefixes:opts+=["-B",str(prefix)+os.sep]
+    argv[first_source:first_source]=opts
+    if libraries:argv+=["-x","none",*map(str,libraries)]
+    return argv
+
+def _artifact(work,cancelled=lambda:False):
+    """Confirm a real x64 Windows executable, not just exit code or a DLL."""
+    path=work/ARTIFACT_NAME
+    permissions.require_internal(path)
+    if not _ordinary(path) or not path.is_relative_to(work):
+        raise ValueError("编译器未产生可信的普通 PE 文件")
+    identity=path.stat();size=identity.st_size
+    def same(st):
+        return (stat.S_ISREG(st.st_mode) and st.st_nlink==1
+                and (st.st_dev,st.st_ino,st.st_size,st.st_mtime_ns)==
+                    (identity.st_dev,identity.st_ino,identity.st_size,identity.st_mtime_ns))
+    if not 512<=size<=MAX_ARTIFACT:raise ValueError("PE 文件大小超出验证范围")
+    sha=hashlib.sha256()
+    with path.open("rb") as f:
+        if not same(os.fstat(f.fileno())):raise ValueError("PE 文件身份在打开时发生变化")
+        dos=f.read(64)
+        if len(dos)!=64 or dos[:2]!=b"MZ":raise ValueError("编译结果不是 PE 可执行文件")
+        pe_offset=struct.unpack_from("<I",dos,60)[0]
+        if pe_offset<64 or pe_offset>size-24:raise ValueError("无效 PE 文件头偏移")
+        f.seek(pe_offset)
+        coff=f.read(24)
+        if len(coff)!=24 or coff[:4]!=b"PE\x00\x00":raise ValueError("无效 PE 签名")
+        machine,sections=struct.unpack_from("<HH",coff,4)
+        optional_size,characteristics=struct.unpack_from("<HH",coff,20)
+        if (machine!=0x8664 or not 1<=sections<=96 or not characteristics&2 or characteristics&0x2000
+            or not 112<=optional_size<=4096 or pe_offset+24+optional_size+40*sections>size):
+            raise ValueError("编译结果不是有效 x64 PE 可执行映像")
+        optional=f.read(optional_size)
+        if len(optional)!=optional_size or struct.unpack_from("<H",optional)[0]!=0x20B:
+            raise ValueError("编译结果缺少 PE32+ 可选头")
+        entry=struct.unpack_from("<I",optional,16)[0]
+        if not entry:raise ValueError("PE 可执行映像入口无效")
+        valid_entry=False
+        for _ in range(sections):
+            section=f.read(40)
+            if len(section)!=40:raise ValueError("PE 节表不完整")
+            virtual_size,rva,raw_size,raw_ptr=struct.unpack_from("<IIII",section,8)
+            flags=struct.unpack_from("<I",section,36)[0]
+            if raw_size and (raw_ptr==0 or raw_ptr+raw_size>size):raise ValueError("PE 节数据超出文件范围")
+            if rva<=entry<rva+max(virtual_size,raw_size) and flags&0x20000000:valid_entry=True
+        if not valid_entry:raise ValueError("PE 入口不在可执行节内")
+        f.seek(0)
+        while True:
+            if cancelled():return None
+            chunk=f.read(1024*1024)
+            if not chunk:break
+            sha.update(chunk)
+        if not same(os.fstat(f.fileno())):raise ValueError("PE 文件读取期间发生变化")
+    if not _ordinary(path) or not same(path.stat()):raise ValueError("PE 文件验证期间发生变化")
+    return sha.hexdigest(),size
+
 # Windows Job Object owns only the spawned driver + its compiler children.
 # Launch suspended, assign before any source parsing/child creation, then
 # resume that process's sole initial thread. Fail closed if containment fails.
@@ -376,6 +509,25 @@ def _resume(k,pid):
     try:
         if k.ResumeThread(thread)!=1:raise OSError("编译器线程挂起状态不可信")
     finally:k.CloseHandle(thread)
+def _workspace_bounded(work):
+    """Poll private build temp usage; refuse links or unexpectedly large output."""
+    total=0;count=0
+    try:
+        for current,dirs,files in os.walk(work,followlinks=False):
+            for name in dirs+files:
+                count+=1
+                if count>128:return False
+                try:meta=(Path(current)/name).lstat()
+                except FileNotFoundError:continue  # compiler may replace its own temp
+                if stat.S_ISLNK(meta.st_mode) or getattr(meta,"st_file_attributes",0)&0x400:return False
+                if stat.S_ISREG(meta.st_mode):
+                    if meta.st_nlink!=1:return False
+                    total+=meta.st_size
+                    if total>MAX_WORKSPACE:return False
+                elif not stat.S_ISDIR(meta.st_mode):return False
+    except OSError:return False
+    return True
+
 def _run(argv,work,toolchain,timeout,cancelled):
     """Returns (exit_code, reason). An uncontained process never resumes."""
     if cancelled():return None,"cancelled"
@@ -399,6 +551,7 @@ def _run(argv,work,toolchain,timeout,cancelled):
             started=time.monotonic();_resume(k,proc.pid)
             while True:
                 if cancelled():return None,"cancelled"
+                if not _workspace_bounded(work):return None,"resource"
                 code=proc.poll()
                 if code is not None:return code,"exited"
                 if time.monotonic()-started>=timeout:return None,"timeout"
@@ -421,15 +574,18 @@ def _read_diagnostics(work,toolchain):
     message=raw.decode("utf-8",errors="replace")
     for old,new in ((str(work),"<验证临时目录>"),(str(toolchain.root),"<MinGW>"),
                     (str(toolchain.qt_root) if toolchain.qt_root else "","<Qt SDK>")):
-        if old:message=re.sub(re.escape(old),lambda _:new,message,flags=re.I)
+        if old:
+            for variant in {old,old.replace("\\","/")}:
+                message=re.sub(re.escape(variant),lambda _:new,message,flags=re.I)
     return tuple(line.strip()[:300] for line in message.splitlines() if line.strip())[:12]
 
-def validate(language,content,*,manifest=None,cancelled=lambda:False,timeout=20.0,allow_compiler=False):
+def validate(language,content,*,manifest=None,cancelled=lambda:False,timeout=20.0,allow_compiler=False,build=False):
     """Validate in memory or an isolated installation-owned temp directory.
 
-    verified means *syntax only*, never successful link, execution, full build,
-    behavior or tests. Compiler calls require an affirmative verification-stage
-    decision from caller; unavailable is explicitly distinct from verified.
+    Compiler calls require an affirmative verification-stage decision from the
+    caller. Syntax verification and native compile/link verification are
+    different levels; neither executes generated code or validates behavior.
+    A native artifact is hashed in the isolated directory and then cleaned.
     """
     if cancelled():return Verification("cancelled","static_only",("验证已取消",))
     try:content=_check_manifest(language,content,manifest)
@@ -441,6 +597,8 @@ def validate(language,content,*,manifest=None,cancelled=lambda:False,timeout=20.
             try:compile(source,name,"exec",dont_inherit=True,optimize=0)
             except (SyntaxError,ValueError,MemoryError,RecursionError) as exc:return _failed(f"{name}: {str(exc)[:300]}","python_syntax")
         if cancelled():return Verification("cancelled","python_syntax",("验证已取消",))
+        if build:
+            return Verification("unavailable","python_syntax",("Python 语法已通过；未发现已验证的独立运行隔离环境，不运行生成程序或测试",),"Python compile")
         return Verification("verified","python_syntax",("全部 Python 文件通过语法编译；未执行代码、导入模块或运行测试",),"Python compile")
     headers={name for name in content if PurePosixPath(name).suffix.lower() in (".h",".hpp",".hh",".hxx")}
     files=sorted(name for name in content if PurePosixPath(name).suffix.lower() in (".c",".cpp",".cc",".cxx",".h",".hpp",".hh",".hxx"))
@@ -449,10 +607,12 @@ def validate(language,content,*,manifest=None,cancelled=lambda:False,timeout=20.
     used=[]
     for name in files:
         if cancelled():return Verification("cancelled","static_only",("验证已取消",))
-        try:used.extend(_preprocessor(content[name],headers,allowed,name,quote_dirs))
+        try:used.extend(_preprocessor(content[name],headers,allowed,name,quote_dirs,build=build))
         except ValueError as exc:return _failed(f"{name}: {exc}")
+    level="native_build" if build else "compiler_syntax"
+    action="完整编译链接" if build else "语法验证"
     if not allow_compiler:
-        return _unavailable("源文件固定清单及安全预处理检查完成；尚未授权启动本地编译器，未完成实际 C/C++ 语法验证")
+        return _unavailable("安全预处理检查完成；尚未授权启动本地编译器，未完成实际"+action)
     try:
         timeout=float(timeout)
         if not 0<timeout<=45:raise ValueError("编译验证超时必须在 0–45 秒范围内")
@@ -474,14 +634,23 @@ def validate(language,content,*,manifest=None,cancelled=lambda:False,timeout=20.
                 dest.parent.mkdir(parents=True,exist_ok=True)
                 if not _ordinary(dest.parent,directory=True):raise ValueError("源码父目录不可信")
                 with dest.open("xb") as f:f.write(content[name].encode("utf-8"))
-            code,reason=_run(_argv(chain,language,files,work,quote_dirs),work,chain,timeout,cancelled)
-            if reason=="cancelled":return Verification("cancelled","compiler_syntax",("已取消并终止本次隔离编译器",))
-            if reason=="timeout":return _unavailable("语法验证超时，已终止隔离编译器；未判定通过","compiler_syntax")
+            argv=_build_argv(chain,language,files,work,quote_dirs) if build else _argv(chain,language,files,work,quote_dirs)
+            code,reason=_run(argv,work,chain,timeout,cancelled)
+            if reason=="cancelled":return Verification("cancelled",level,("已取消并终止本次隔离编译器",))
+            if reason=="timeout":return _unavailable(action+"超时，已终止隔离编译器；未判定通过",level)
+            if reason=="resource":return _unavailable(action+"临时输出超出资源或路径限制，已终止隔离编译器；未判定通过",level)
             diagnostics=_read_diagnostics(work,chain)
-            tool="Qt MinGW "+("GCC" if language=="c" else "G++")+" -fsyntax-only"
-            if code==0:return Verification("verified","compiler_syntax",("全部源文件和头文件通过语法检查；未链接、未运行代码，未执行 CMake/qmake/moc",),tool)
-            if diagnostics and any("error:" in x.lower() for x in diagnostics) and not any("internal compiler error" in x.lower() for x in diagnostics):
-                return Verification("failed","compiler_syntax",diagnostics,tool)
-            return Verification("unavailable","compiler_syntax",diagnostics or ("编译器退出异常，未判定通过",),tool)
+            tool="Qt MinGW "+("GCC" if language=="c" else "G++")+(" compile/link" if build else " -fsyntax-only")
+            if code==0:
+                if not build:return Verification("verified","compiler_syntax",("全部源文件和头文件通过语法检查；未链接、未运行代码，未执行 CMake/qmake/moc",),tool)
+                identity=_artifact(work,cancelled)
+                if identity is None:return Verification("cancelled",level,("编译链接已结束，但产物核验已取消",),tool)
+                digest,size=identity
+                result=Verification("verified",level,("指定 C/C++ 翻译单元完成实际编译链接，并校验 x64 PE 可执行文件及 SHA256；临时产物仅用于验证，不执行、不保留，未运行 CMake/qmake/moc 或测试",),tool,digest,size)
+            elif diagnostics and any("error:" in x.lower() or "undefined reference" in x.lower() for x in diagnostics) and not any("internal compiler error" in x.lower() for x in diagnostics):
+                result=Verification("failed",level,diagnostics,tool)
+            else:result=Verification("unavailable",level,diagnostics or ("编译器退出异常，未判定通过",),tool)
+        # TemporaryDirectory completed cleanup successfully before reporting.
+        return result
     except (OSError,ValueError,RuntimeError,subprocess.SubprocessError) as exc:
-        return _unavailable("无法安全完成本地编译验证："+str(exc)[:250],"compiler_syntax")
+        return _unavailable("无法安全完成本地编译验证："+str(exc)[:250],level)

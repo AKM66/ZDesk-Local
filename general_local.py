@@ -38,9 +38,25 @@ ARITH=re.compile(r"^(?:算(?:一下|一算)?|计算(?:一下)?)\s*([0-9\s.+\-*/(
 FOLDER_NAMES={"桌面":"Desktop","下载文件夹":"Downloads","下载目录":"Downloads","文档文件夹":"Documents","文档目录":"Documents"}
 
 # Code editing scopes are user-authored absolute paths, never model guesses.
-_DEV_REQUEST=re.compile(r"^(编译并修复|检查并修复|编译检查|静态检查|语法检查|验证语法|分析|审查|阅读|理解|检查|修改|修复|完善|重构|优化|编译)(?:一下)?\s*(?:现有(?:的)?)?(?:代码项目|源代码|源码|源文件|代码|项目|工程)\s*")
+_DEV_REQUEST=re.compile(r"^(完整编译并修复|完整构建并修复|编译链接并修复|编译并修复|检查并修复|完整编译|完整构建|编译链接|编译检查|静态检查|语法检查|验证语法|分析|审查|阅读|理解|检查|修改|修复|完善|重构|优化|编译|构建)(?:一下)?\s*(?:现有(?:的)?)?(?:代码项目|源代码|源码|源文件|代码|项目|工程)\s*")
 _DEV_VERIFY_WORDS=re.compile(r"编译检查|静态检查|语法检查|验证语法|静态校验|并编译|编译并修复")
+_DEV_BUILD_WORDS=re.compile(r"完整编译|完整构建|编译链接|并构建")
 def development_request(s):
+    prefix=r"^(?:测试函数|测试代码|测试项目)\s*"
+    test=re.fullmatch(prefix+r'[“"]([^”"]+)[”"]\s*(?:[，,；;]\s*)?(?:用例[：:]?\s*)?(.+)',s)
+    if test:
+        raw,case_text=test[1].strip(),test[2].strip()
+    else:
+        bare=re.fullmatch(prefix+r'([A-Za-z]:[\\/][^<>|*?\r\n，,；;“”"]+)[，,；;]\s*(?:用例[：:]?\s*)?(.+)',s)
+        if bare:
+            test=bare;raw,case_text=bare[1].strip(),bare[2].strip()
+    if test:
+        if not re.fullmatch(r"[A-Za-z]:[\\/].{1,260}",raw) or ":" in raw[2:] or any(part in (".","..") for part in re.split(r"[\\/]",raw[2:])):
+            return Goal("clarify",s,detail="请明确普通本机 Python 源文件绝对路径及具体用例。")
+        # JSON/asssert test data is not scanned for command verbs or executed.
+        return Goal("dev_test",s,path=raw,subject=case_text)
+    if re.match(r"^(?:测试函数|测试代码|测试项目)",s):
+        return Goal("clarify",s,detail='请给出单个 Python 源文件及独立用例，例如：测试函数 "E:/demo/app.py"，用例 [{"function":"add","args":[2,3],"expected":5}]。仅安全纯函数解释测试，不运行任意程序。')
     match=_DEV_REQUEST.match(s)
     if not match:return None
     verb=match[1];tail=s[match.end():].strip()
@@ -56,16 +72,19 @@ def development_request(s):
         return Goal("clarify",s,detail="请指定普通本机绝对路径，不能包含路径穿越、网络路径或设备路径。")
     if re.search(r"删除|覆盖整个项目|上传|发布|发送|下载|安装|执行命令|运行脚本|启动程序|运行程序|运行代码|部署|提交",detail):
         return Goal("clarify",s,detail="开发模式只读取明确源码、预览具体修改和静态编译检查；不会运行模型生成的程序、脚本或安装/上传文件。")
+    if verb in ("完整编译","完整构建","编译链接","构建"):
+        return Goal("dev_verify",s,path=raw,subject=detail,detail="build")
     if verb in ("编译检查","静态检查","语法检查","验证语法","编译"):
-        return Goal("dev_verify",s,path=raw,subject=detail)
+        return Goal("dev_verify",s,path=raw,subject=detail,detail="build" if verb=="编译" else "")
     if verb in ("分析","审查","阅读","理解","检查"):
         return Goal("dev_analyze",s,path=raw,subject=detail or "分析项目结构、主要功能及可验证的风险或问题")
-    checks=verb in ("编译并修复","检查并修复") or bool(_DEV_VERIFY_WORDS.search(detail))
-    if not detail and verb in ("编译并修复","检查并修复"):
+    builds=bool(_DEV_BUILD_WORDS.search(verb) or _DEV_BUILD_WORDS.search(detail))
+    checks=builds or verb in ("编译并修复","检查并修复") or bool(_DEV_VERIFY_WORDS.search(detail))
+    if not detail and verb in ("编译并修复","检查并修复","完整编译并修复","完整构建并修复","编译链接并修复"):
         detail="只修复静态语法或编译错误，保持项目已有功能"
     if not detail:
         return Goal("clarify",s,detail="请补充明确的修改目标或可复现的错误；不会在没有范围的情况下重写整个工程。")
-    return Goal("dev_edit",s,path=raw,subject=detail,detail="verify" if checks else "")
+    return Goal("dev_edit",s,path=raw,subject=detail,detail="build" if builds else "verify" if checks else "")
 
 def split_app(s):
     s=tasks.command_text(s)
@@ -115,7 +134,7 @@ def compile_goal(goal):
         if READ_AFTER_APP.fullmatch(tail) and not ACTION_AFTER.search(tail) and not re.search(r"完成.{0,3}(?:日常|任务)|日常.{0,15}完成|点击|输入|滚动|切换",tail):
             return Goal("app_read",s,app=app,subject=tail)
         # Explicitly named window and explicit visual action, not an invented target.
-        if re.search(r"^(?:把|将)?(?:帮我)?(?:找到|查找|点击|输入|切换|选择|滚动|进入|打开|完成|调整|设置|修复|修好|操作|执行)",tail):
+        if re.search(r"^(?:把|将)?(?:帮我)?(?:找到|查找|点击|输入|切换|选择|滚动|进入|打开|完成|调整|设置|修复|修好|操作|执行|勾选|取消勾选|选中|启用|禁用|关闭|展开|折叠|收起)",tail):
             return Goal("app_visual",s,app=app,subject=tail)
     # Report folder organization proposal before touching any user file.
     fm=FOLDER.match(s)
@@ -135,7 +154,7 @@ def compile_goal(goal):
     if ARITH.fullmatch(s):return Goal("calculate",s,subject=s)
     # Keep the explicit current-window scope, but give the navigation
     # executor only the literal requested operation (not the scope prefix).
-    literal=re.fullmatch(r"在\s*"+CURRENT+r"(?:里面|内部|内|里|中|上)?\s*(?:帮我)?((?:点击|单击|选择|查找|寻找|找到|定位).{1,80})",s)
+    literal=re.fullmatch(r"在\s*"+CURRENT+r"(?:里面|内部|内|里|中|上)?\s*(?:帮我)?((?:点击|单击|选择|选中|切换到|查找|寻找|找到|定位|取消勾选|勾选|启用|开启|禁用|关闭|展开|折叠|收起).{1,80})",s)
     if literal and not WRITE_OR_EXTERNAL.search(s):
         return Goal("current_visual",s,subject=literal[1])
     if re.search(CURRENT,s) and (ACTION_AFTER.search(s) or re.search(r"^(?:请|帮我)?(?:在|把|将|修复|修好|找到|查找|处理|操作)",s)) and not WRITE_OR_EXTERNAL.search(s):

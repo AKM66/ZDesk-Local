@@ -142,7 +142,7 @@ def _issue_resume(plan,artifact,pending,trace,shown,started=None,attempts=0):
         _purge(now);_RESUME_LIVE[nonce]=(token.signature,started)
     return token
 
-def _consume_resume(token):
+def _consume_resume(token,export=False):
     if not isinstance(token,ResumeToken):raise ValueError("没有可续做的已核验任务回执")
     now=time.monotonic()
     if now<token.started or now-token.started>_RESUME_SECONDS or token.attempts>=_MAX_RESUME_ATTEMPTS:
@@ -154,31 +154,53 @@ def _consume_resume(token):
     with _RESUME_LOCK:
         _purge(now)
         saved=_RESUME_LIVE.get(token.nonce)
-        if saved is None or not hmac.compare_digest(saved[0],token.signature):
-            raise ValueError("这份续做回执已经使用或失效")
-        _RESUME_LIVE.pop(token.nonce,None)
-    if _artifact_proof(token.artifact.path)!=token.artifact:
-        raise ValueError("已生成文件与上次核验结果不一致，请重新指定任务")
-    # Capability check in addition to integrity check: continuation has no
-    # file write/read-source/model API and may perform only missing displays.
-    plan=token.plan;saved_paths=paths(plan)
-    if len(saved_paths)!=1 or Path(saved_paths[0][0])!=Path(token.artifact.path):
-        raise ValueError("续做输出范围与原计划不一致")
-    completed={x[0] for x in token.trace}
-    steps={s.id:s for s in plan.steps}
-    pending_ids=set()
-    for sid,kind,target in token.pending:
-        s=steps.get(sid)
-        if sid in completed or sid in pending_ids or not s or s.kind!="show_"+kind:
-            raise ValueError("续做步骤范围不合法")
-        if kind=="browser":
-            if public_web.clean_url(target)!=target:raise ValueError("续做公开网页目标无效")
-        elif kind not in ("wps","word","vscode","explorer") or Path(target)!=Path(token.artifact.path):
-            raise ValueError("续做展示文件不匹配")
-        pending_ids.add(sid)
-    if completed|pending_ids!=set(steps) or completed&pending_ids:
-        raise ValueError("这份续做没有完整覆盖原任务")
-    return token
+        if saved is None or len(saved)!=2 or not hmac.compare_digest(saved[0],token.signature):
+            raise ValueError("这份续做回执已经使用、导出中或失效")
+        if export:
+            _RESUME_LIVE[token.nonce]=saved+("export",)
+        else:
+            _RESUME_LIVE.pop(token.nonce,None)
+    try:
+        if _artifact_proof(token.artifact.path)!=token.artifact:
+            raise ValueError("已生成文件与上次核验结果不一致，请重新指定任务")
+        # Capability check in addition to integrity check: continuation has no
+        # file write/read-source/model API and may perform only missing displays.
+        plan=token.plan;saved_paths=paths(plan)
+        if len(saved_paths)!=1 or Path(saved_paths[0][0])!=Path(token.artifact.path):
+            raise ValueError("续做输出范围与原计划不一致")
+        completed={x[0] for x in token.trace}
+        steps={s.id:s for s in plan.steps}
+        pending_ids=set()
+        for sid,kind,target in token.pending:
+            s=steps.get(sid)
+            if sid in completed or sid in pending_ids or not s or s.kind!="show_"+kind:
+                raise ValueError("续做步骤范围不合法")
+            if kind=="browser":
+                if public_web.clean_url(target)!=target:raise ValueError("续做公开网页目标无效")
+            elif kind not in ("wps","word","vscode","explorer") or Path(target)!=Path(token.artifact.path):
+                raise ValueError("续做展示文件不匹配")
+            pending_ids.add(sid)
+        if completed|pending_ids!=set(steps) or completed&pending_ids:
+            raise ValueError("这份续做没有完整覆盖原任务")
+        return token
+    except BaseException:
+        if export:finish_resume_export(token,False)
+        raise
+
+def finish_resume_export(token,committed):
+    """A successful durable export transfers, rather than duplicates, authority."""
+    if not isinstance(token,ResumeToken):return
+    with _RESUME_LOCK:
+        saved=_RESUME_LIVE.get(token.nonce)
+        if saved is None or len(saved)!=3 or saved[2]!="export" or not hmac.compare_digest(saved[0],token.signature):return
+        if committed:_RESUME_LIVE.pop(token.nonce,None)
+        else:_RESUME_LIVE[token.nonce]=saved[:2]
+
+
+def reserve_resume_export(token):
+    """Authenticate the live receipt and reserve its single-use authority."""
+    return _consume_resume(token,export=True)
+
 
 def _normalize_app(name):
     norm=tasks.normalize_app(name)
