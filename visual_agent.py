@@ -12,6 +12,7 @@ ROOT=permissions.state_root()
 STORE=ROOT/"visual_skills.json"
 MAX_STEPS=18
 MAX_SECONDS=150
+MAX_SETTLE_READS=2
 # Explicit delegation to the currently selected window, not every conversational sentence.
 PREFIX=re.compile(r"^(?:请|帮我|请帮我)?(?:自主操作|自主执行|自主完成|自动完成|自动执行|自动操作|代我完成)[：:，, ]*(.+)$",re.S)
 RISK=re.compile(r"密码|验证码|登录|登陆|授权|权限|许可|付款|充值|消费|购买|订单|交易|结算|兑换|转账|提现|删除|清除|覆盖|提交|发送|发布|上传|共享|安装|脚本|命令行|终端|关闭|退出|退出登录|账号|账户|绑定|验证|password|sign.?in|log.?in|captcha|allow|permission|admin|payment|purchase|checkout|buy|sell|trade|transfer|delete|remove|erase|overwrite|submit|send|publish|upload|share|install|terminal|script|command|quit|exit|account|redeem|confirm|accept|agree",re.I)
@@ -63,8 +64,36 @@ def canonical(text):return screen.canonical(nav_label(text) or str(text))
 def _hash(data):return hashlib.sha256(json.dumps(data,ensure_ascii=False,sort_keys=True,separators=(",",":")).encode()).hexdigest()
 
 def state_key(targets):
-    # Text-state signature only; geometry deliberately excluded, never persists raw OCR.
-    return _hash(sorted(set(canonical(t["label"]) for t in visible(targets,"") if t["label"])))
+    # Text-state signature over the actual bounded observation, NOT the
+    # 42-element model prompt. Geometry deliberately excluded for skill reuse.
+    # Distinct controls with identical text count separately. An OCR fragment
+    # of a native control is not another control.
+    labels={}
+    for t in targets:
+        label=canonical(t.get("text",""))
+        if not label:continue
+        # Wall clocks, frame-rate counters and bare countdowns are changing
+        # pixels, not navigation. A task progress fraction (e.g. 2/3) remains
+        # part of the state signature.
+        if re.fullmatch(r"(?:\d{1,2}:\d{2}(?::\d{2})?(?:am|pm)?|(?:fps[:=]?)?\d+(?:\.\d+)?fps|fps[:=]?\d+(?:\.\d+)?)",label,re.I):continue
+        # Ignore OCR fragments within longer, matching readable labels; OCR
+        # line segmentation and merged CJK fragments vary between observations.
+        if t.get("source")=="ocr" and t.get("role")=="word" and any(
+            u is not t and u.get("source")=="ocr" and u.get("role") in ("line","phrase","region")
+            and label in canonical(u.get("text",""))
+            and screen.overlapping_rect(t["rect"],u["rect"]) for u in targets):continue
+        labels.setdefault(label,[]).append(t)
+    return _hash(sorted((label,len(screen.control_groups(items))) for label,items in labels.items()))
+
+def _has_observation(targets):
+    return any(canonical(t.get("text","")) or t.get("source")=="uia" and t.get("focused") for t in targets)
+
+def _focus_snapshot(targets):
+    # Ephemeral focused state supports keyboard/edit input evidence without
+    # persisting private field values or treating their change as reusable
+    # navigation. An unavailable value is not an empty value.
+    focused=[t for t in targets if t.get("source")=="uia" and t.get("focused")]
+    return _hash(sorted((canonical(t.get("text","")),str(t.get("role","")),str(t.get("runtime_id","") or t.get("automation_id","")),bool(t.get("editable") and t.get("value_known")),str(t.get("value","")) if t.get("editable") and t.get("value_known") else "") for t in focused))
 
 def identity(app,goal):return _hash([app.casefold(),canonical(goal)])
 
@@ -81,7 +110,7 @@ def load(app,goal,path=STORE):
 
 def remember(app,goal,trace,path=STORE):
     if not app or risky(goal) or not trace:return False
-    if any(not nav_label(t.get("label","")) or not t.get("changed") for t in trace):return False
+    if any(not nav_label(t.get("label","")) or not t.get("navigation_changed",t.get("changed")) or t.get("action","click")!="click" for t in trace):return False
     data=_load(Path(path));data.pop(identity(app,goal),None)
     data[identity(app,goal)]=[{ "state":t["state"],"label":nav_label(t["label"]) } for t in trace[:MAX_STEPS]]
     data=dict(list(data.items())[-24:]);path=Path(path);permissions.require_internal(path);path.parent.mkdir(parents=True,exist_ok=True)
@@ -131,11 +160,7 @@ def mark_regions(frame,box,targets,limit=8):
 def unique_label(targets,label):
     expected=canonical(label)
     matches=[t for t in targets if canonical(t.get("text",""))==expected and (t["source"]=="ocr" or t["role"] in screen.INTERACTIVE)]
-    native=[t for t in matches if t["source"]=="uia"]
-    groups=[]
-    for t in native or matches:
-        if not any(screen.rect_close(t["rect"],x["rect"]) for x in groups):groups.append(t)
-    return groups[0] if len(groups)==1 else None
+    return screen.unique_observed_control(matches)
 
 def lookup(hints,state,targets,failed):
     for hint in hints:
@@ -177,9 +202,39 @@ def completion_proof(target):
     label=str(target.get("label",""))
     if not label or nav_label(label) or risky(label) or target.get("role") in screen.INTERACTIVE:
         return False
-    if re.search(r"未完成|没完成|未成功|失败|not completed|incomplete|failed|remaining|待完成|进行中",label,re.I):
+    if re.search(r"未完成|没完成|未成功|失败|未通过|待完成|进行中|完成后|完成率|成功率|尚需|not\s+(?:yet\s+)?(?:completed?|successful|passed|achieved)|incomplete|failed|remaining|unsuccessful|pending|in progress|success rate|complete(?:d)? after",label,re.I):
         return False
-    return bool(re.search(r"已完成|完成成功|任务完成|挑战完成|通关成功|已达成|已通过|成功完成|completed|successfully completed|challenge complete|task complete|practice complete|passed|success",label,re.I))
+    return bool(re.search(r"已完成|完成成功|任务完成|挑战完成|通关成功|已达成|已通过|成功完成|\b(?:completed|successfully completed|challenge complete|task complete|practice complete|passed|success)\b",label,re.I))
+
+def fresh_completion_proof(proof,targets,fresh):
+    """Repeat literal completion evidence on a second screenshot of same hwnd.
+
+    The caller must independently capture the fresh screen and verify window
+    identity, then run goal-specific model verification on that observation.
+    A label printed on a button or duplicated/conflicting OCR is not proof.
+    IDs are capture-local and deliberately not reused across snapshots.
+    """
+    def verified_item(items,expected):
+        matches=[]
+        for t in items:
+            label=t.get("text","")
+            if canonical(label)!=expected or not completion_proof(dict(t,label=label)):continue
+            if any(u is not t and u.get("source")=="uia" and u.get("role") in screen.INTERACTIVE
+                   and screen.overlapping_rect(u["rect"],t["rect"]) for u in items):continue
+            # A clipped positive OCR word inside a larger observed negative
+            # status (e.g. 'completed' in 'not completed') cannot serve as proof.
+            if any(u is not t and canonical(label) in canonical(u.get("text",""))
+                   and canonical(label)!=canonical(u.get("text",""))
+                   and screen.overlapping_rect(u["rect"],t["rect"])
+                   and not completion_proof(dict(u,label=u.get("text",""))) for u in items):continue
+            matches.append(t)
+        return screen.unique_observed_control(matches)
+    expected=canonical(proof.get("label",""))
+    if not expected or not completion_proof(proof):return None
+    initial=verified_item(targets,expected);later=verified_item(fresh,expected)
+    if not initial or initial["id"]!=proof["id"] and not any(t["id"]==proof["id"] and screen.same_observed_control(t,initial) for t in targets):return None
+    if not later:return None
+    return {"id":later["id"],"label":later["text"],"role":later["role"],"source":later["source"]}
 
 def verify_prompt(goal,targets,proof):
     return ("Independently verify whether the goal is ALREADY completed, not whether the UI has a control capable of completing it. "
@@ -221,12 +276,21 @@ def explicit_input(goal,targets):
 def action_policy(result,targets,box,goal,vision=False):
     action=screen.resolve_action(result,targets,box,vision=vision)
     kind=action["action"];t=action.get("evidence",{})
+    if screen.goal_excludes_target(goal,t.get("text","")) or screen.goal_excludes_target(goal,action.get("destination_evidence",{}).get("text","")):
+        raise ValueError("用户明确禁止此目标操作，未执行")
     if risky(goal) or risky(t.get("text","")) or risky(result.get("reason","")):action["manual_only"]=True
     if kind=="click":
         if t.get("source")=="region":action["manual_only"]=True
         # Ground automatic clicks in a uniquely observed label; graphics-only need user review.
         hit=unique_label(targets,t.get("text","")) if t.get("text") else None
-        if not hit or hit["id"]!=t.get("id") and not screen.rect_close(hit["rect"],t["rect"]):action["manual_only"]=True
+        if not hit or hit["id"]!=t.get("id") and not screen.same_observed_control(hit,t):action["manual_only"]=True
+        # A model-selected OCR label can overlap a native control; prefer the
+        # stable native InvokePattern when both agree on one actual location.
+        if hit and hit.get("source")=="uia" and hit["id"]!=t.get("id"):
+            action=screen.resolve_action(dict(action,target=hit["id"]),targets,box,vision=vision)
+            t=action["evidence"]
+        if t and any(u is not t and risky(u.get("text","")) and screen.overlapping_rect(u["rect"],t["rect"]) for u in targets):
+            action["manual_only"]=True
         if t.get("source")=="ocr" and (not nav_label(t.get("text","")) and not screen.goal_supports_target(goal,t.get("text",""))):
             action["manual_only"]=True
         # Unknown native labels too require direct intent or low-risk navigation semantics.
@@ -257,22 +321,67 @@ class Session:
         self.start=now();self.now=now
         self.hints=load(app,goal,path);self.trace=[];self.failed=set();self.pending=None;self.last_change=False
         self.cached=0;self.last_state="";self.dispatched=0
-    def state(self,targets,delta):
+        self._last_focus="";self._last_observed=False
+        self._attempts=set();self._failed_actions=set()
+        self.observation_pending=False;self.observation_notice=""
+    def state(self,targets,delta,settle=False):
+        """Read observations; optionally allow two bounded post-action settle reads.
+
+        Existing callers need not settle. A live caller should call with
+        settle=True, then if observation_pending take a new screenshot instead
+        of dispatching any action. No pixel-only animation authorizes learning.
+        """
         state=state_key(targets)
+        observed=_has_observation(targets);focus=_focus_snapshot(targets)
+        self.observation_pending=False;self.observation_notice=""
         if self.pending is not None:
-            step=self.pending;self.pending=None
-            changed=state!=step["state"]
+            step=self.pending
+            nav_changed=observed and step["observed_before"] and state!=step["state"]
+            focus_changed=observed and step["observed_before"] and focus!=step["focus_before"]
+            changed=nav_changed or focus_changed
+            if settle and not changed and step["settle_reads"]<MAX_SETTLE_READS:
+                step["settle_reads"]+=1
+                self.observation_pending=True
+                self.observation_notice="动作已发出；尚未看到可靠变化，重新读取当前窗口（%d/%d）"%(step["settle_reads"],MAX_SETTLE_READS)
+                return state
+            self.pending=None
             # Pixel motion alone (e.g. animated games) never authorizes learning.
-            step["changed"]=changed;step["observed"]=delta
+            step["changed"]=changed;step["navigation_changed"]=nav_changed
+            step["observed"]=delta
+            step["outcome"]="navigation_changed" if nav_changed else "focus_changed" if focus_changed else "no_evidence" if not observed else "no_observed_progress"
             self.trace.append(step)
-            if not changed:self.failed.add((step["state"],canonical(step["label"])))
+            if not changed:
+                self.failed.add((step["state"],canonical(step["label"])))
+                self._failed_actions.add((step["state"],step["signature"]))
+                self.observation_notice="已发出操作，但回读没有可核实变化；不会重复同一操作。"
+            else:self.observation_notice="已观察到界面状态变化；仍需核验目标是否完成。" if nav_changed else "已观察到焦点或控件值变化；仍需核验目标是否完成。"
+            self.last_change=changed
         self.last_state=state
+        self._last_focus=focus;self._last_observed=observed
         return state
-    def check_budget(self):
-        if self.dispatched>=MAX_STEPS or self.now()-self.start>MAX_SECONDS:raise RuntimeError("视觉任务达到安全时间/步数上限，未证实完成")
+    def check_budget(self,for_dispatch=True):
+        # The final allowed input still deserves a post-action observation.
+        # Reaching the step cap prohibits further dispatch, not verification.
+        if (for_dispatch and self.dispatched>=MAX_STEPS) or self.now()-self.start>MAX_SECONDS:raise RuntimeError("视觉任务达到安全时间/步数上限，未证实完成")
+    def _signature(self,action):
+        # Labels and action kind, not capture-local IDs or replayed coordinates.
+        # Keep exact inputs private by hashing in memory, never logging text.
+        return _hash([action.get("action"),canonical(action.get("evidence",{}).get("text","")),canonical(action.get("destination_evidence",{}).get("text","")),action.get("keys",[]),action.get("amount"),action.get("duration_ms"),action.get("text","")])
+    def can_attempt(self,action,state=None):
+        state=self.last_state if state is None else state
+        label=canonical(action.get("evidence",{}).get("text",action.get("action","")))
+        key=(state,self._signature(action))
+        return self.dispatched<MAX_STEPS and self.now()-self.start<=MAX_SECONDS and not self.observation_pending and self.pending is None and key not in self._failed_actions and key not in self._attempts and (state,label) not in self.failed
+    def failure_labels(self,state=None):
+        state=self.last_state if state is None else state
+        return sorted({label for st,label in self.failed if st==state}|{canonical(t["label"]) for t in self.trace if t["state"]==state})
     def record(self,action):
+        if self.pending is not None:raise RuntimeError("先回读上一步操作，未发送新操作")
         label=action.get("evidence",{}).get("text","") or action.get("action","")
-        self.pending={"state":self.last_state,"label":label[:75],"action":action["action"],"changed":False}
+        signature=self._signature(action)
+        self._attempts.add((self.last_state,signature))
+        self.pending={"state":self.last_state,"label":label[:75],"action":action["action"],"changed":False,"signature":signature,
+                      "focus_before":self._last_focus,"observed_before":self._last_observed,"settle_reads":0}
         self.dispatched+=1
         if action.get("_learned"):self.cached+=1
     def done(self):

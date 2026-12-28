@@ -2,12 +2,12 @@
 import ctypes
 from ctypes import wintypes
 import queue
-import re
 import threading
 import tkinter as tk
 from tkinter import ttk
 from PIL import Image, ImageDraw, ImageTk
 import model_local
+import task_progress
 from tray_local import TrayIcon
 
 BG="#19222f"
@@ -69,6 +69,7 @@ class Overlay:
         self.tip_window=None
         self.tip_timer=None
         self.busy=False
+        self.task_snapshot=None
         self.shortcut=False
         self.tray_ready=False
         self.user_hidden=False
@@ -107,7 +108,7 @@ class Overlay:
         self.tray=TrayIcon()
         root.after(100,self.poll_hotkey)
         root.bind("<Escape>",self.escape)
-        root.bind("<F8>",lambda e:self.app.finish("已通过 F8 停止。") if self.busy or self.voice_state!="off" else None)
+        root.bind("<F8>",lambda e:self.app.finish("已通过 F8 停止。") if self._has_active_task() else None)
         root.protocol("WM_DELETE_WINDOW",self.close)
         root.after(180,app.goal.focus_set)
     def px(self,n):return max(1,round(n*self.scale))
@@ -147,6 +148,10 @@ class Overlay:
         elif kind=="hide":line([(9,17),(23,17)])
         elif kind=="close":line([(10,10),(22,22)]);line([(22,10),(10,22)])
         elif kind=="stop":rect((10,10,22,22),radius=2,fill=fg)
+        elif kind=="pause":
+            rect((10,8,13,24),radius=1,fill=fg);rect((19,8,22,24),radius=1,fill=fg)
+        elif kind=="resume":
+            d.polygon([pt(11,7),pt(25,16),pt(11,25)],fill=fg)
         elif kind=="trash":
             line([(8,10),(24,10)]);line([(13,7),(19,7)]);rect((10,12,22,26),radius=2)
             line([(14,15),(14,22)],width=1.5);line([(18,15),(18,22)],width=1.5)
@@ -357,6 +362,8 @@ class Overlay:
         self.hint.pack(side="right")
         self.app.stop=self.button(line,"■ 停止",lambda:self.app.finish("已停止。"),danger=True)
         self.app.stop.config(state="disabled")
+        self.pause_btn=self.button(line,"在安全检查点暂停",lambda:self._task_request("pause_task"),icon="pause")
+        self.resume_btn=self.button(line,"重新观察后继续",lambda:self._task_request("resume_task"),icon="resume")
         self.reply_text=tk.StringVar(value="今天想让我帮你做什么？")
         self.reply_label=tk.Label(frame,textvariable=self.reply_text,bg=BG,fg=TEXT,font=self.font(10),
                                   anchor="w",justify="left",wraplength=self.width-self.px(46))
@@ -386,6 +393,13 @@ class Overlay:
         tk.Frame(self.details,bg=BORDER,height=1).pack(fill="x",pady=(self.px(8),self.px(8)))
         row=tk.Frame(self.details,bg=BG);row.pack(fill="x")
         self.label(row,"操作与识屏",TEXT).pack(side="left")
+        self.progress_anchor=row
+        self.progress_frame=tk.Frame(self.details,bg=BG)
+        self.label(self.progress_frame,"本次任务进度（最近状态）",ACCENT).pack(anchor="w")
+        self.progress_details=tk.Text(self.progress_frame,height=4,wrap="word",bg=PANEL,fg=TEXT,
+                                      font=self.font(9),padx=self.px(8),pady=self.px(5),relief="flat",
+                                      bd=0,highlightthickness=0,state="disabled")
+        self.progress_details.pack(fill="x",pady=(2,self.px(5)))
         a.go=self.button(row,"识屏预览",a.start);a.go.pack(side="right")
         a.auto=self.button(row,"强制执行",lambda:a.start(True));a.auto.pack(side="right")
         a.run=self.button(self.details,"确认执行当前步骤",a.approve,primary=True);a.run.config(state="disabled")
@@ -456,47 +470,93 @@ class Overlay:
             self.reply+=text
             value=self.reply.replace("桌助（任务结果）：","").replace("桌助：","").strip()
             self.reply_text.set(value[:65]+("…  对话 ↗" if len(value)>65 else ""))
+    def _has_active_task(self):
+        state=getattr(self,"task_snapshot",None)
+        return self.busy or self.voice_state!="off" or bool(state and state.phase in ("paused","pausing"))
+    def _task_request(self,method):
+        # Only explicitly implemented executor callbacks can pause or resume.
+        # The UI never saves/replays a stale action or calls finish as "pause".
+        state=getattr(self,"task_snapshot",None)
+        callback=getattr(self.app,method,None)
+        allowed=state and (state.can_pause if method=="pause_task" else state.can_resume)
+        if allowed and callable(callback):callback()
+    def _sync_task_controls(self):
+        state=getattr(self,"task_snapshot",None)
+        can_pause=bool(state and state.can_pause and callable(getattr(self.app,"pause_task",None)))
+        can_resume=bool(state and state.can_resume and callable(getattr(self.app,"resume_task",None)))
+        active=self._has_active_task()
+        self.app.stop.config(state="normal" if active else "disabled")
+        if active:
+            self.hint.pack_forget()
+            if not self.app.stop.winfo_manager():self.app.stop.pack(side="right",padx=(0,self.px(5)))
+        else:
+            self.app.stop.pack_forget()
+            if not self.hint.winfo_manager():self.hint.pack(side="right")
+        for name,show in (("pause_btn",can_pause),("resume_btn",can_resume),
+                          ("hud_pause_btn",can_pause),("hud_resume_btn",can_resume)):
+            button=getattr(self,name,None)
+            if button is not None:
+                if show and not button.winfo_manager():button.pack(side="right",padx=(0,self.px(3)))
+                elif not show:button.pack_forget()
+    def task_update(self,state):
+        """Render an explicit executor Snapshot, never a model-generated status."""
+        previous=getattr(self,"task_snapshot",None)
+        if state is not None:
+            if not isinstance(state,task_progress.Snapshot):raise TypeError("Expected task progress Snapshot")
+            if previous is not None and state.generation<previous.generation:return
+        self.task_snapshot=state
+        if state is not None:
+            short=state.compact()
+            colors={"verified":"#9dd6c4","unverified":MUTED,"failed":DANGER,"blocked":"#ffc881",
+                    "cancelled":MUTED,"paused":"#ffc881","pausing":"#ffc881"}
+            self.status.configure(fg=colors.get(state.phase,ACCENT))
+            self.state_text.set(short)
+            if self.hud_visible:self.hud_text.set(short[:60])
+            if hasattr(self,"progress_details"):
+                if not self.progress_frame.winfo_manager():self.progress_frame.pack(fill="x",after=self.progress_anchor)
+                self.progress_details.configure(state="normal")
+                self.progress_details.delete("1.0","end")
+                self.progress_details.insert("end",state.details())
+                self.progress_details.see("end")
+                self.progress_details.configure(state="disabled")
+        elif hasattr(self,"progress_frame"):
+            self.progress_frame.pack_forget()
+        self._sync_task_controls()
     def status_update(self,value):
         first=str(value).splitlines()[0] if value else ""
-        if self.busy:short="● "+first[:33]
-        elif first.startswith("已请求"):short="✓ 已发出请求"
-        elif first.startswith(("已执行","任务结束","智能体任务完成","已完成本地工作流","已处理","已通过浏览器查找框")):short="✓ 任务已结束"
-        elif "失败" in first or "未完成" in first or "错误" in first:short="! 操作未完成"
-        elif "停止" in first:short="◇ 已停止"
-        elif "回答完成" in first:short="✓ 回答完成"
-        else:short="◇ "+first[:22]
-        if not self.busy:
-            timing=re.search(r"(?:总耗时\s*|·\s*)(\d+(?:\.\d+)?)\s*秒",str(value))
-            if timing:short=short+" · "+timing[1]+"秒"
+        state=getattr(self,"task_snapshot",None)
+        if state is not None and (state.terminal or self.busy or state.phase=="paused"):
+            short=state.compact()
+        else:short=task_progress.legacy_status(value,self.busy)
         self.state_text.set(short)
-        if self.hud_visible:self.hud_text.set(first[:52])
+        if state is None:self.status.configure(fg=DANGER if short.startswith("!") else MUTED if short.startswith("◇") else ACCENT)
+        if self.hud_visible:self.hud_text.set(short[:60] if state is not None and not state.terminal else first[:52])
     def set_voice_state(self,state):
         self.voice_state=state
         active=state!="off"
         self.icon_state(self.app.voice_button,active,"打断播报并继续聆听" if state=="speaking" else "停止语音对话" if active else "开启语音对话")
         labels={"listening":"● 正在监听 · 本地麦克风","thinking":"● 正在思考 / 执行","speaking":"● 本地语音播报","review":"◇ 请检查识别文字并发送"}
-        if active:self.state_text.set(labels.get(state,"● 语音模式"))
-        if state=="off" and not self.busy:self.state_text.set("◇ 就绪 · 本地")
-        self.app.stop.config(state="normal" if active or self.busy else "disabled")
-        if active or self.busy:
-            self.hint.pack_forget()
-            self.app.stop.pack(side="right",padx=(0,self.px(4)))
-        else:
-            self.app.stop.pack_forget();self.hint.pack(side="right")
+        task=getattr(self,"task_snapshot",None)
+        if task and not task.terminal and (self.busy or task.phase=="paused"):
+            self.state_text.set(task.compact())
+        elif active:self.state_text.set(labels.get(state,"● 语音模式"))
+        elif not self.busy:self.state_text.set("◇ 就绪 · 本地")
+        self._sync_task_controls()
     def set_busy(self,busy):
         self.hide_tip()
+        old_busy=self.busy
         self.busy=busy
         if busy:
-            self.hint.pack_forget()
-            self.app.stop.pack(side="right",padx=(0,self.px(5)))
+            # A new (not resumed) task gets its own typed generation. Don't
+            # display the old terminal status while a new request is starting.
+            state=getattr(self,"task_snapshot",None)
+            if not old_busy and state is not None and state.terminal:
+                self.task_snapshot=None
+                if hasattr(self,"progress_frame"):self.progress_frame.pack_forget()
             self.state_text.set("● 正在处理")
         else:
-            if self.voice_state!="off":
-                self.app.stop.config(state="normal")
-                self.app.stop.pack(side="right",padx=(0,self.px(4)))
-            else:
-                self.app.stop.pack_forget();self.hint.pack(side="right")
             self.hide_hud()
+        self._sync_task_controls()
     def poll_hotkey(self):
         try:
             while True:
@@ -505,7 +565,7 @@ class Overlay:
                     self.shortcut=val
                     self.hint.config(text="Ctrl+Shift+Space" if val else "托盘恢复")
                 elif kind=="toggle":
-                    if self.busy or self.voice_state!="off":self.app.finish("已通过快捷键停止。")
+                    if self._has_active_task():self.app.finish("已通过快捷键停止。")
                     elif self.user_hidden or self.root.state()=="withdrawn":self.reveal()
                     else:self.hide()
         except queue.Empty:pass
@@ -533,13 +593,13 @@ class Overlay:
         if not self.tray_ready and not self.shortcut:
             self.app.log("系统托盘尚不可用，保留浮窗以便恢复。")
             return
-        if self.busy or self.voice_state!="off":self.app.finish("已停止。")
+        if self._has_active_task():self.app.finish("已停止。")
         self.hide_tip()
         self.user_hidden=True
         self.set_composer_focus(False)
         self.root.withdraw()
     def escape(self,event=None):
-        if self.busy or self.voice_state!="off":self.app.finish("已通过 Esc 停止。")
+        if self._has_active_task():self.app.finish("已通过 Esc 停止。")
         elif self.mode!="compact":self.set_mode("compact")
         else:self.hide()
         return "break"
@@ -562,6 +622,12 @@ class Overlay:
         self.label(h,"ZDesk  ●",ACCENT).pack(side="left",padx=self.px(10))
         self.label(h,fg=TEXT,textvariable=self.hud_text,anchor="w").pack(side="left",fill="x",expand=True)
         self.button(h,"■ 停止",lambda:self.app.finish("已停止。"),danger=True).pack(side="right",padx=self.px(4),pady=2)
+        self.hud_pause_btn=self.button(h,"在安全检查点暂停",lambda:self._task_request("pause_task"),icon="pause")
+        self.hud_resume_btn=self.button(h,"重新观察后继续",lambda:self._task_request("resume_task"),icon="resume")
+        # No temporary tooltip window over the active target application's HUD.
+        for button in (self.hud_pause_btn,self.hud_resume_btn):
+            button.unbind("<Enter>");button.unbind("<Leave>");button.unbind("<FocusIn>");button.unbind("<FocusOut>")
+        self._sync_task_controls()
         w=min(self.px(450),self.root.winfo_screenwidth()-20)
         x=self.root.winfo_screenwidth()-w-self.px(18)
         h.geometry(f"{w}x{self.px(43)}+{x}+{self.px(22)}")
@@ -583,7 +649,8 @@ class Overlay:
         # Never show an activating overlay: preserve foreground safety checks.
         if not self.prepare_hud():return
         before=USER.GetForegroundWindow()
-        self.hud_text.set("本地分析与执行中…")
+        state=getattr(self,"task_snapshot",None)
+        self.hud_text.set(state.compact()[:60] if state is not None and not state.terminal else "本地分析与执行中…")
         self.hud.deiconify();self.hud.update_idletasks()
         if USER.GetForegroundWindow()!=before:
             self.hud.withdraw();return

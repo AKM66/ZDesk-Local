@@ -7,7 +7,7 @@ import task_local as tasks
 import public_web
 
 URL=re.compile(r"https?://[^\s，。；、！？<>\"“”]+",re.I)
-WEB_VERB=re.compile(r"读取|阅读|查看|总结|概括|提炼|整理|参考|查阅|分析",re.I)
+WEB_VERB=re.compile(r"读取|阅读|查看|总结|概括|提炼|整理|参考|查阅|分析|找出|提取|列出|获取",re.I)
 WEB_SCOPE=re.compile(r"网页|网址|链接|https?://",re.I)
 RESEARCH=re.compile(r"联网(?:搜索|查找|查询|检索|查资料)|网上(?:搜索|查找|查资料)|搜索(?:公开)?资料|检索(?:公开)?资料|查找(?:公开)?资料|查资料|参考网络资料|查一下网上",re.I)
 AI=re.compile(r"deepseek|深度求索|chatgpt|claude|gemini|豆包|kimi|通义|千问网页版",re.I)

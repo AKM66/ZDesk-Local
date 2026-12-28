@@ -13,7 +13,7 @@ try {
         if (($node.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { throw 'Installation path uses a reparse point.' }
         $node = $node.Parent
     }
-    foreach ($relative in @('.zdesk-state','.zdesk-state\tmp','.zdesk-state\ollama-home','.zdesk-state\pip-cache')) {
+    foreach ($relative in @('.zdesk-state','.zdesk-state\tmp','.zdesk-state\logs','.zdesk-state\ollama-home','.zdesk-state\pip-cache')) {
         $path=Join-Path $root.FullName $relative
         if (Test-Path -LiteralPath $path) {
             $item=Get-Item -Force -LiteralPath $path

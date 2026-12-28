@@ -41,8 +41,9 @@ def enable_runtime():
     # so extraction occurs in the already redirected non-C temp directory.
     if on_c_drive(INSTALL):raise FilePermissionError("ZDesk 不自动在 C 盘安装目录写入；请将程序放在其他本地磁盘。")
     temp=STATE/"tmp"
-    require_internal(temp)
-    temp.mkdir(parents=True,exist_ok=True)
+    for folder in (temp,STATE/"logs"):
+        require_internal(folder)
+        folder.mkdir(parents=True,exist_ok=True)
     for key in ("TEMP","TMP","TMPDIR","OLLAMA_TMPDIR"):os.environ[key]=str(temp)
     import tempfile
     tempfile.tempdir=str(temp)

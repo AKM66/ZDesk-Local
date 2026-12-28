@@ -103,6 +103,40 @@ def rect_close(a,b):
     bx,by=(b[0]+b[2])/2,(b[1]+b[3])/2
     return abs(ax-bx) <= 12 and abs(ay-by) <= 12
 
+def overlapping_rect(a,b,threshold=.65):
+    """One compact observation can be an OCR fragment of a larger control."""
+    try:
+        l=max(a[0],b[0]);t=max(a[1],b[1]);r=min(a[2],b[2]);d=min(a[3],b[3])
+        smaller=min((a[2]-a[0])*(a[3]-a[1]),(b[2]-b[0])*(b[3]-b[1]))
+        return smaller>0 and max(0,r-l)*max(0,d-t)>=threshold*smaller
+    except (IndexError,TypeError,ValueError):return False
+
+def same_observed_control(a,b):
+    """Prefer an actual UIA control over OCR of its label, not another location.
+
+    Distinct native runtime IDs are distinct controls, even with identical
+    geometry. Never collapse two controls using label or nearest-center alone.
+    """
+    if a.get("source")==b.get("source")=="uia":
+        ra,rb=a.get("runtime_id"),b.get("runtime_id")
+        if ra and rb and ra!=rb:return False
+        return rect_close(a["rect"],b["rect"]) and overlapping_rect(a["rect"],b["rect"])
+    return overlapping_rect(a["rect"],b["rect"])
+
+def control_groups(matches):
+    """Cluster only mutually agreeing evidence. A broad OCR line cannot bridge two controls."""
+    ordered=sorted(matches,key=lambda t:(t.get("source")=="uia",bool(t.get("invokable") and t.get("runtime_id")),t.get("role")=="region",t.get("role")=="phrase"),reverse=True)
+    groups=[]
+    for t in ordered:
+        possible=[g for g in groups if all(same_observed_control(t,old) for old in g)]
+        if len(possible)==1:possible[0].append(t)
+        else:groups.append([t])
+    return groups
+
+def unique_observed_control(matches):
+    groups=control_groups(matches)
+    return groups[0][0] if len(groups)==1 else None
+
 def merge_ocr_cjk(items):
     # WinRT can split each Chinese character into an independent word.
     # Merge adjacent CJK-only words on the same line while retaining originals.
@@ -141,8 +175,6 @@ def make_targets(data, box):
                 r=[r[0]+box[0],r[1]+box[1],r[2]+box[0],r[3]+box[1]]
             r=valid_rect(r,box)
             if not r: continue
-            if any(canonical(label)==canonical(t["text"]) and rect_close(r,t["rect"]) and t["source"]==source for t in all_items):
-                continue
             entry=dict(source=source,text=label,role=role,rect=r,focused=bool(obj.get("focused",False)),editable=bool(obj.get("editable",role=="Edit")))
             if source=="uia":
                 runtime=obj.get("runtime_id")
@@ -153,6 +185,8 @@ def make_targets(data, box):
                 if entry["focused"] and entry["editable"]:
                     entry["value"]=str(obj.get("value",""))[:300]
                     entry["value_known"]=bool(obj.get("value_known",False))
+            if any(canonical(label)==canonical(t["text"]) and rect_close(entry["rect"],t["rect"]) and same_observed_control(entry,t) and t["source"]==source for t in all_items):
+                continue
             all_items.append(entry)
             if len(all_items)>=MAX_TARGETS:break
         if len(all_items)>=MAX_TARGETS:break
@@ -229,7 +263,7 @@ def merge_targets(seed,extra):
     """Merge new observations with stable local IDs; deduplicate same-source geometry."""
     merged=[dict(t) for t in seed]
     for item in extra:
-        duplicate=next((i for i,t in enumerate(merged) if t["source"]==item["source"] and canonical(t["text"])==canonical(item["text"]) and rect_close(t["rect"],item["rect"])),None)
+        duplicate=next((i for i,t in enumerate(merged) if t["source"]==item["source"] and canonical(t["text"])==canonical(item["text"]) and rect_close(t["rect"],item["rect"]) and same_observed_control(t,item)),None)
         if duplicate is None:merged.append(dict(item))
         elif item["source"]=="ocr" and item["role"]=="region" and merged[duplicate]["role"]=="line":
             # A localized region is better click evidence than a whole OCR line.
@@ -279,15 +313,11 @@ def exact_click(goal, targets, history=()):
     if not matches:
         equivalents=ALIASES.get(label,())
         matches=[t for t in targets if canonical(t["text"]) in tuple(canonical(v) for v in equivalents) and (t["source"]=="ocr" or t["role"] in INTERACTIVE)]
-    # If UIA locates the label precisely, prefer it; never pick between duplicates.
-    ui=[t for t in matches if t["source"]=="uia"]
-    matches=ui or matches
-    groups=[]
-    for t in matches:
-        if not any(rect_close(t["rect"],g["rect"]) for g in groups): groups.append(t)
-    if len(groups)!=1:return None
-    if groups[0]["source"]=="ocr" and groups[0]["role"]=="line":return None
-    return {"action":"click","target":groups[0]["id"],"reason":"本地识屏精确匹配："+groups[0]["text"]}
+    # Prefer UIA only when it refers to the same physical observation.
+    # An independent second OCR match is ambiguous, not a reason to ignore it.
+    chosen=unique_observed_control(matches)
+    if not chosen or chosen["source"]=="ocr" and chosen["role"]=="line":return None
+    return {"action":"click","target":chosen["id"],"reason":"本地识屏精确匹配："+chosen["text"]}
 
 
 # Small bilingual equivalents used only for explicit, single-control commands.
@@ -309,18 +339,24 @@ def single_control_goal(goal):
         return False
     return any(x in g for x in ("点击","单击","打开","选择","保存","保留","应用","帮助","取消","关闭","open","click","choose","save","apply","help","cancel","keep"))
 
-def goal_supports_target(goal, label):
-    # Only automatically trust text planner button clicks with positive textual evidence.
-    # Negated or semantically inferred targets require a preview.
-    g=canonical(goal); l=canonical(label)
-    if not l:return False
+def _target_terms(label):
+    l=canonical(label)
+    if not l:return set()
     terms={l}
     for chinese, english in ALIASES.items():
         if l==canonical(chinese) or l in tuple(canonical(v) for v in english):
             terms.add(canonical(chinese)); terms.update(canonical(v) for v in english)
-    for term in terms:
-        if term and re.search(r"(?:不要|别|不许|禁止|不点击|不选|donot|don't|not|never)"+re.escape(term),g):
-            return False
+    return terms
+
+def goal_excludes_target(goal,label):
+    g=canonical(goal)
+    return any(re.search(r"(?:不要|别|不许|禁止|勿|不点击|不选|donot|don't|not|never)(?:(?:点击|单击|选择|按下|打开|进入|click|choose|select|open))?"+re.escape(term),g) for term in _target_terms(label))
+
+def goal_supports_target(goal, label):
+    # Only automatically trust text planner button clicks with positive textual evidence.
+    # Negated or semantically inferred targets require a preview.
+    g=canonical(goal);terms=_target_terms(label)
+    if goal_excludes_target(goal,label):return False
     return any(term and term in g for term in terms)
 
 def select_targets(goal, targets, limit=32):
