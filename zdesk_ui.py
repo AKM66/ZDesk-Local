@@ -4,12 +4,11 @@ from ctypes import wintypes
 import queue
 import threading
 import tkinter as tk
-from tkinter import ttk
+from tkinter import ttk, colorchooser
 from PIL import Image, ImageDraw, ImageTk
 import model_local
 import task_progress
 import appearance_local as appearance
-from tray_popup import TrayPopup
 from tray_local import TrayIcon
 
 BG="#19222f"
@@ -68,7 +67,7 @@ class Overlay:
         self.app,self.root=app,root
         self.mode="compact"
         self.appearance=appearance.load();self.palette=appearance.Palette(self.appearance)
-        self.tray_popup=None;self.screen_size=None
+        self.settings_window=None;self.screen_size=None
         self.voice_state="off"
         self.tip_window=None
         self.tip_timer=None
@@ -428,8 +427,6 @@ class Overlay:
         a.preview.pack(fill="both",expand=True)
     def draw(self,event=None):
         w=max(2,self.canvas.winfo_width());h=max(2,self.canvas.winfo_height())
-        # A never-mapped hidden overlay can be 1x1. Its next Configure event draws the new palette.
-        if w<20 or h<20:return
         if (w,h)==getattr(self,"draw_size",None):return
         self.draw_size=(w,h)
         im=Image.new("RGB",(w,h),KEY);d=ImageDraw.Draw(im)
@@ -543,15 +540,84 @@ class Overlay:
                            settings.y if settings.y is not None else self.root.winfo_y(),self.height)
         if self.task_snapshot is not None:self.task_update(self.task_snapshot)
         else:self.status.configure(fg=self.color(ACCENT))
-    def show_tray_menu(self,position):
+    def appearance_settings(self):
+        if self._has_active_task():
+            self.app.log("请先完成或停止任务、退出语音模式，再调整浮窗设置。");return
+        if getattr(self,"settings_window",None) is not None:
+            self.settings_window.lift();return
         self.hide_tip()
-        existing=getattr(self,"tray_popup",None)
-        if existing is not None:
-            existing.close();return
-        TrayPopup(self,position)
-    def dismiss_tray_menu(self):
-        popup=getattr(self,"tray_popup",None)
-        if popup is not None:popup.close()
+        self.root.deiconify();self.root.lift();self.user_hidden=False
+        self.root.update_idletasks()
+        win=tk.Toplevel(self.root);self.settings_window=win
+        win.title("ZDesk · 外观与位置设置");win.transient(self.root)
+        win.resizable(False,False);win.attributes("-topmost",True)
+        # Use a neutral, readable settings surface independent of the preview.
+        pane=tk.Frame(win,bg="#182331",padx=20,pady=17);pane.pack(fill="both",expand=True)
+        def label(text,**kw):
+            return tk.Label(pane,text=text,bg="#182331",fg="#edf4fc",font=self.font(10),**kw)
+        def close():
+            self.settings_window=None
+            try:win.grab_release()
+            except tk.TclError:pass
+            win.destroy()
+        def maxcoords():
+            return appearance.clamp_position(10**9,10**9,self.width,self.height,
+                          self.root.winfo_screenwidth(),self.root.winfo_screenheight())
+        maxx,maxy=maxcoords()
+        label("浮窗位置（屏幕左上角为 0, 0）").grid(row=0,column=0,columnspan=3,sticky="w",pady=(0,8))
+        xvar=tk.StringVar(value=str(max(0,min(maxx,self.root.winfo_x()))))
+        yvar=tk.StringVar(value=str(max(0,min(maxy,self.root.winfo_y()))))
+        for r,name,var,limit in ((1,"X 坐标",xvar,maxx),(2,"Y 坐标",yvar,maxy)):
+            label(name).grid(row=r,column=0,sticky="w",pady=4)
+            ttk.Spinbox(pane,from_=0,to=limit,textvariable=var,width=12).grid(row=r,column=1,sticky="ew",padx=8)
+            label(f"0 – {limit}").grid(row=r,column=2,sticky="w")
+        label("自定义配色").grid(row=3,column=0,columnspan=3,sticky="w",pady=(16,6))
+        bg=tk.StringVar(value=self.appearance.background);accent=tk.StringVar(value=self.appearance.accent)
+        swatches=[]
+        def update_swatch(var,swatch):
+            try:appearance.rgb(var.get());swatch.configure(bg=var.get())
+            except (ValueError,tk.TclError):pass
+        def select(var):
+            try:appearance.rgb(var.get());initial=var.get()
+            except ValueError:initial="#19222f"
+            chosen=colorchooser.askcolor(color=initial,parent=win,title="选择颜色")[1]
+            if chosen:var.set(chosen)
+        for r,name,var in ((4,"主体背景色",bg),(5,"强调 / 边框色",accent)):
+            label(name).grid(row=r,column=0,sticky="w",pady=4)
+            row=tk.Frame(pane,bg="#182331");row.grid(row=r,column=1,sticky="ew",padx=8)
+            swatch=tk.Label(row,bg=var.get(),width=3,relief="solid",bd=1);swatch.pack(side="left",padx=(0,5))
+            ttk.Entry(row,textvariable=var,width=10).pack(side="left")
+            var.trace_add("write",lambda *_,v=var,w=swatch:update_swatch(v,w))
+            ttk.Button(pane,text="选颜色",command=lambda v=var:select(v)).grid(row=r,column=2,sticky="ew")
+        message=label("超出范围时自动限制；应用后立即生效并记住设置。",wraplength=360,justify="left")
+        message.grid(row=6,column=0,columnspan=3,sticky="w",pady=(12,8))
+        def reset():
+            mx,my=maxcoords()
+            xvar.set(str(mx//2));yvar.set(str(min(my,self.px(34))))
+            bg.set(appearance.DEFAULT_BG);accent.set(appearance.DEFAULT_ACCENT)
+        def apply():
+            try:
+                # Clamp again at apply time, since monitor resolution or mode
+                # may have changed while the settings dialog was open.
+                x,y=appearance.clamp_position(int(xvar.get()),int(yvar.get()),self.width,self.height,
+                              self.root.winfo_screenwidth(),self.root.winfo_screenheight())
+                settings=appearance.Appearance(x,y,bg.get().strip(),accent.get().strip()).checked()
+                saved=appearance.save(settings)
+                self.apply_appearance(saved)
+            except (ValueError,OSError,tk.TclError) as exc:
+                message.configure(text="无法应用："+str(exc),fg="#ffb0b5");return
+            close()
+            self.app.log(f"外观设置已保存 · 位置 X={x}, Y={y}")
+        buttons=tk.Frame(pane,bg="#182331");buttons.grid(row=7,column=0,columnspan=3,sticky="ew",pady=(4,0))
+        ttk.Button(buttons,text="恢复默认",command=reset).pack(side="left")
+        ttk.Button(buttons,text="应用",command=apply).pack(side="right")
+        ttk.Button(buttons,text="取消",command=close).pack(side="right",padx=6)
+        win.protocol("WM_DELETE_WINDOW",close);win.bind("<Escape>",lambda e:close())
+        win.update_idletasks()
+        w,h=win.winfo_reqwidth(),win.winfo_reqheight()
+        x,y=appearance.clamp_position(self.root.winfo_x()+20,self.root.winfo_y()+self.height+10,w,h,
+                                      self.root.winfo_screenwidth(),self.root.winfo_screenheight())
+        win.geometry(f"+{x}+{y}");win.grab_set();win.lift()
     def on_chat(self,text,tag):
         if tag=="user":
             self.reply="";self.reply_text.set("正在处理你的请求…")
@@ -657,8 +723,8 @@ class Overlay:
                     self.shortcut=val
                     self.hint.config(text="Ctrl+Shift+Space" if val else "托盘恢复")
                 elif kind=="toggle":
-                    if getattr(self,"tray_popup",None) is not None:
-                        self.dismiss_tray_menu();continue
+                    if getattr(self,"settings_window",None) is not None:
+                        self.settings_window.lift();continue
                     if self._has_active_task():self.app.finish("已通过快捷键停止。")
                     elif self.user_hidden or self.root.state()=="withdrawn":self.reveal()
                     else:self.hide()
@@ -670,17 +736,15 @@ class Overlay:
                     self.tray_ready=val
                     if not val and self.user_hidden:self.reveal()
                 elif kind=="reveal":
-                    self.dismiss_tray_menu()
                     if self.busy:self.app.finish("已停止。")
                     self.reveal()
-                elif kind=="menu":
-                    self.show_tray_menu(val)
+                elif kind=="settings":
+                    self.appearance_settings()
                 elif kind=="quit":
                     self.close();return
         except queue.Empty:pass
         self.root.after(100,self.poll_hotkey)
     def reveal(self):
-        self.dismiss_tray_menu()
         self.user_hidden=False
         self.root.deiconify();self.root.lift()
         self.root.update_idletasks()
@@ -703,7 +767,6 @@ class Overlay:
         else:self.hide()
         return "break"
     def close(self):
-        self.dismiss_tray_menu()
         self.app.generation+=1
         self.app.stop_voice(quiet=True)
         self.app.voice_backend.dispose()

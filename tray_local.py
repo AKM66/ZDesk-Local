@@ -130,13 +130,23 @@ class TrayIcon:
         self.ready.set()
 
     def _menu(self,hwnd):
-        # The right-button popup itself contains editable controls. A native
-        # TrackPopupMenu cannot host an entry/spinbox, so dispatch the pointer
-        # position to the Tk owner thread instead of opening a second dialog.
-        pos=w.POINT()
-        if not GetCursorPos(c.byref(pos)):return
-        SetForegroundWindow(hwnd)
-        self.events.put(("menu",(int(pos.x),int(pos.y))))
+        menu=CreatePopupMenu()
+        if not menu:
+            self.events.put(("reveal",True));return
+        try:
+            AppendMenu(menu,0,1,"打开 ZDesk")
+            AppendMenu(menu,0,3,"设置…")
+            AppendMenu(menu,0x800,0,None)
+            AppendMenu(menu,0,2,"退出 ZDesk")
+            pos=w.POINT()
+            if not GetCursorPos(c.byref(pos)):return
+            SetForegroundWindow(hwnd)
+            choice=TrackPopupMenu(menu,0x100|0x2,pos.x,pos.y,0,hwnd,None)
+            PostMessage(hwnd,WM_NULL,0,0)
+            if choice==1:self.events.put(("reveal",True))
+            elif choice==2:self.events.put(("quit",True))
+            elif choice==3:self.events.put(("settings",True))
+        finally:DestroyMenu(menu)
 
     def run(self):
         instance=GetModuleHandle(None)
