@@ -107,12 +107,15 @@ class Desktop:
         x,y=(a["rect"][0]+a["rect"][2])//2,(a["rect"][1]+a["rect"][3])//2
         guard=lambda:self.lease_guard(lease.version) and U.GetForegroundWindow() in (previous,bar,self.hwnd)
         if not guard() or not point_belongs(bar,x,y):raise Reobserve("任务栏观察已过期")
-        if self.pointer:self.pointer.show(x,y,"click",wait=True)
+        if self.pointer:
+            shown=self.pointer.show(x,y,"click",wait=True)
+            if shown and not self.pointer.hold(guard):raise Reobserve("真人接管，未点击任务栏")
         try:input_controls.perform({"action":"click","x":x,"y":y},(U.GetSystemMetrics(0),U.GetSystemMetrics(1)),guard,lambda a,b:point_belongs(bar,a,b))
         except Exception as exc:raise PossiblyDispatched("任务栏点击结果不明确，不重复") from exc
         finally:
-            if self.pointer:self.pointer.hide(wait=True)
-        time.sleep(.4)
+            if self.pointer:
+                self.pointer.hold(guard,.28);self.pointer.hide(wait=True)
+        time.sleep(.15)
         if not self.lease_guard(lease.version,self.hwnd):raise Reobserve("激活结果未匹配目标窗口")
         return lease
     def observe(self):
@@ -145,19 +148,29 @@ class Desktop:
         if max(diff)>8 or not point_belongs(self.hwnd,x,y):raise Reobserve("控件像素/窗口归属变化")
         guard=lambda:self.guard(obs)
         if not guard():raise Reobserve("人工输入使点击计划失效")
-        if self.pointer:self.pointer.show(x,y,"click",wait=True)
+        if self.pointer:
+            shown=self.pointer.show(x,y,"click",wait=True)
+            if shown and not self.pointer.hold(guard):raise Reobserve("真人已接管，未点击")
         try:
             if not guard():raise Reobserve("真人已接管，未点击")
             input_controls.perform({"action":"click","x":x,"y":y},frame.size,guard,lambda a,b:point_belongs(self.hwnd,a,b))
         except Reobserve:raise
         except Exception as exc:raise PossiblyDispatched(note+"点击结果不明确，不重复派发") from exc
         finally:
-            if self.pointer:self.pointer.hide(wait=True)
-        time.sleep(.25)
+            if self.pointer:
+                self.pointer.hold(guard,.32);self.pointer.hide(wait=True)
+        time.sleep(.12)
     def type(self,obs,text):
         if not isinstance(text,str) or not text or len(text)>1200 or any(ch in text for ch in "\r\n\t"):raise ControlBlocked("只支持普通单行文字")
         self._fresh_box(obs);guard=lambda:self.guard(obs)
         if not guard():raise Reobserve("人工输入使输入计划失效")
+        pointer=self.pointer
+        at=w.POINT()
+        if pointer and U.GetCursorPos(c.byref(at)) and point_belongs(self.hwnd,at.x,at.y):
+            if pointer.show(at.x,at.y,"move",wait=True) and not pointer.hold(guard,.2):raise Reobserve("真人接管，未输入")
         try:self.type_text(text,guard)
         except Exception as exc:raise PossiblyDispatched("输入可能已部分派发；不要重发") from exc
+        finally:
+            if pointer:
+                pointer.hold(guard,.3);pointer.hide(wait=True)
         time.sleep(.25)

@@ -10,7 +10,7 @@ import os
 import threading
 import time
 
-SIZE=46
+SIZE=76
 CENTER=15
 KINDS=frozenset(("move","click","double_click","right_click","drag","scroll","invoke","uia"))
 WS_POPUP=0x80000000
@@ -167,10 +167,18 @@ class _NativeOverlay:
             gdi.Ellipse(hdc,*edges)
             gdi.SelectObject(hdc,pen(CYAN,2));gdi.Ellipse(hdc,*edges)
             gdi.SelectObject(hdc,brush(BORDER));gdi.SelectObject(hdc,pen(TEAL,1))
-            gdi.RoundRect(hdc,21,24,45,43,7,7)
+            # Draw a conspicuous dedicated arrow and large offset badge.
+            points=(wintypes.POINT*7)(*[wintypes.POINT(x,y) for x,y in (
+                (CENTER,CENTER),(CENTER+7,CENTER+33),(CENTER+13,CENTER+23),
+                (CENTER+23,CENTER+39),(CENTER+29,CENTER+35),
+                (CENTER+19,CENTER+19),(CENTER+30,CENTER+18))])
+            gdi.SelectObject(hdc,brush(CYAN));gdi.SelectObject(hdc,pen(BORDER,2))
+            gdi.Polygon(hdc,points,len(points))
+            gdi.SelectObject(hdc,brush(BORDER));gdi.SelectObject(hdc,pen(TEAL,2))
+            gdi.RoundRect(hdc,39,39,74,65,9,9)
             oldfont=gdi.SelectObject(hdc,gdi.GetStockObject(17)) # DEFAULT_GUI_FONT
             gdi.SetBkMode(hdc,1);gdi.SetTextColor(hdc,CYAN)
-            gdi.TextOutW(hdc,25,25,"ZD",2)
+            gdi.TextOutW(hdc,48,44,"ZD",2)
         finally:
             if oldpen:gdi.SelectObject(hdc,oldpen)
             if oldbrush:gdi.SelectObject(hdc,oldbrush)
@@ -222,6 +230,7 @@ class _NativeOverlay:
                 ("GetStockObject",[int_],ptr),("SelectObject",[wintypes.HDC,ptr],ptr),
                 ("DeleteObject",[ptr],bool_),("Ellipse",[wintypes.HDC,int_,int_,int_,int_],bool_),
                 ("RoundRect",[wintypes.HDC,int_,int_,int_,int_,int_,int_],bool_),
+                ("Polygon",[wintypes.HDC,ctypes.POINTER(wintypes.POINT),int_],bool_),
                 ("SetBkMode",[wintypes.HDC,int_],int_),("SetTextColor",[wintypes.HDC,dword],dword),
                 ("TextOutW",[wintypes.HDC,int_,int_,wintypes.LPCWSTR,int_],bool_),
             ):sig(gdi,n,types,restype)
@@ -307,6 +316,16 @@ class Pointer:
             if self._closed or not self._enabled:return False
             ticket=self._backend.submit(spec)
         return self._backend.wait(ticket,spec) if wait else ticket is not None
+
+    def hold(self,guard,seconds=.32):
+        """Keep an action marker perceptible without delaying human takeover."""
+        deadline=time.monotonic()+max(0,min(1,float(seconds)))
+        while time.monotonic()<deadline:
+            if not guard():
+                self.suppress()
+                return False
+            time.sleep(min(.025,max(0,deadline-time.monotonic())))
+        return bool(guard())
 
     def hide(self,wait=False):
         with self._lock:

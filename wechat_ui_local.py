@@ -395,7 +395,7 @@ def observe_empty(frame,box,composer):
         # A caret by itself may be OCR'd as a vertical line. Only tolerate an
         # actual geometry-overlapping vertical caret, never other text.
         for row in rows:
-            if not caret or row["text"] not in ("|","丨","l","I") or _overlap(row["rect"],caret)<.3*min(_area(row["rect"]),_area(caret)):return None
+            if not caret or row["text"] not in ("|","丨","l","I",chr(92)) or _overlap(row["rect"],caret)<.2*min(_area(row["rect"]),_area(caret)):return None
     return dict(rect=area,empty=True,caret_rect=caret)
 
 def observe_caret(frame,box,composer):

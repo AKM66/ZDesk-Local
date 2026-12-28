@@ -1376,7 +1376,9 @@ class App:
                 self.finish(communication.error,outcome="awaiting_input");return
             self.pending_wechat=wechat_message.pending(communication)
             self.log("已识别微信消息任务，准备真实定位聊天")
-            if getattr(self,"human_monitor",None):self.root.withdraw()
+            if getattr(self,"human_monitor",None):
+                self.root.withdraw()
+                self.ui.show_hud()
             threading.Thread(target=self.wechat_message_worker,args=(self.generation,communication),daemon=True).start();return
         if resume_cross:
             self.visual_goal=None;self.automatic=False
@@ -1427,7 +1429,7 @@ class App:
                 if general.kind=="calculate" and general.app:
                     calc_plan=calculator_local.compile_request(general.subject)
                     if calc_plan:
-                        self.root.withdraw()
+                        self.root.withdraw();self.ui.show_hud()
                         threading.Thread(target=self.calculator_worker,args=(self.generation,general,calc_plan),daemon=True).start();return
                 if general.kind=="organize":
                     # Neither scanning nor confirmation writes anything; avoid Tk
@@ -1458,7 +1460,7 @@ class App:
             # the window, never while a launch or permission prompt is pending.
             if re.match(r"^(?:打开|启动).{1,80}?(?:然后|接着|[，,]|并)",self.visual_goal) and self.visual_launch is None:
                 self.finish("无法确认要启动的本地应用，请先打开目标，再发自主操作指令。");return
-            self.root.withdraw()
+            self.root.withdraw();self.ui.show_hud()
             self.root.after(50,self.check_stop,self.generation)
             if self.visual_launch:
                 self.log("正在启动明确指定的本地应用，等待确认窗口…")
@@ -1472,7 +1474,7 @@ class App:
             self.automatic=True
             self.log("正在确认当前浏览器窗口并执行…")
             self.own_hwnd=USER.GetAncestor(self.root.winfo_id(),2)
-            self.root.withdraw()
+            self.root.withdraw();self.ui.show_hud()
             self.root.after(50,self.check_stop,self.generation)
             self.root.after(300,self.browser_execute,self.generation,browser)
             return
@@ -1529,6 +1531,7 @@ class App:
             self.root.after(50,self.check_stop,self.generation)
         self.own_hwnd=USER.GetAncestor(self.root.winfo_id(),2)
         self.root.withdraw()
+        if self.automatic:self.ui.show_hud()
         self.root.after(300,self.take_if_current,self.generation)
     def capture_general_read(self,generation,hwnd,title,query):
         if generation!=self.generation:return
@@ -2253,13 +2256,14 @@ class App:
         done=threading.Event();approved=[False]
         def ask():
             if generation!=self.generation:done.set();return
+            self.ui.hide_hud()
             self.root.deiconify()
             self.log("已在真实微信聊天中输入草稿，等待本次发送确认")
             pointer=getattr(self,"agent_pointer",None)
             if pointer:pointer.suppress()
             image=receipt.get("image")
             if image is None:done.set();return
-            dialog=tk.Toplevel(self.root);dialog.title("ZDesk 微信发送确认");dialog.transient(self.root)
+            dialog=tk.Toplevel(self.root);dialog.title("ZDesk 微信发送确认");dialog.transient(self.root);dialog.attributes("-topmost",True)
             display=image.copy();display.thumbnail((620,260))
             photo=ImageTk.PhotoImage(display)
             text="实际聊天收件人："+str(full)+"\n拟发送原文："+body+"\n"
@@ -2272,8 +2276,13 @@ class App:
             ttk.Button(bar,text="取消，保持未发送",command=close).pack(side="left",padx=6)
             ttk.Button(bar,text="已核对真实草稿，确认发送",command=lambda:close(True)).pack(side="left",padx=6)
             dialog.protocol("WM_DELETE_WINDOW",close);dialog.bind("<Escape>",lambda e:close());dialog.grab_set()
-            dialog.wait_window()
-            if generation==self.generation:self.root.withdraw()
+            timer=dialog.after(119000,close)
+            try:dialog.wait_window()
+            finally:
+                try:self.root.after_cancel(timer)
+                except tk.TclError:pass
+            if generation==self.generation:
+                self.root.withdraw();self.ui.show_hud()
             done.set()
         self.root.after(0,ask)
         deadline=time.monotonic()+120
@@ -2402,7 +2411,7 @@ class App:
         self.last_hwnd=getattr(self,"_paused_hwnd",None)
         recovery=getattr(self,"target_recovery",None)
         if recovery:recovery.resume()
-        self.root.withdraw()
+        self.root.withdraw();self.ui.show_hud()
         self.root.after(50,self.check_stop,generation)
         def go():
             if generation!=self.generation:return
@@ -2475,7 +2484,6 @@ class App:
         if generation!=self.generation:return
         if self.human_checkpoint(generation,self.take_if_current,(generation,)):return
         if self.pause_checkpoint(generation):return
-        if getattr(self,"ui",None):self.ui.hide_hud()
         if self.automatic and self.steps is not None:
             if self.open_app:
                 hwnd=USER.GetForegroundWindow();buf=ctypes.create_unicode_buffer(256)
@@ -2493,6 +2501,7 @@ class App:
                 verified=False
                 if self.history and self.history[-1].get("action")=="type" and USER.GetForegroundWindow()==self.target:
                     try:
+                        if getattr(self,"ui",None):self.ui.hide_hud()
                         frame,box=screen.grab_frame(self.target)
                         evidence,_,_=screen.inspect_frame(self.target,frame,box,only_uia=True)
                         typed=self.history[-1].get("text","")
@@ -2508,6 +2517,7 @@ class App:
                     self.open_deadline=time.monotonic()+8
                     self.root.after(250,self.take_if_current,generation);return
                 except Exception as exc:self.finish("打开应用失败："+str(exc));return
+        if getattr(self,"ui",None):self.ui.hide_hud()
         self.take()
     def render(self,result=None):
         if self.frame is None:return
@@ -3102,7 +3112,8 @@ class App:
             if (type(x) is not int or type(y) is not int) and isinstance(rect,(list,tuple)) and len(rect)==4:
                 x,y=(rect[0]+rect[2])//2,(rect[1]+rect[3])//2
             if type(x) is int and type(y) is int and point_belongs(target,x,y):
-                pointer.show(x,y,action.get("action","click") if action.get("action") in ("click","move","double_click","right_click","drag","scroll") else "uia",wait=True)
+                if pointer.show(x,y,action.get("action","click") if action.get("action") in ("click","move","double_click","right_click","drag","scroll") else "uia",wait=True):
+                    pointer.hold(guard,.32)
         if not guard():raise RuntimeError("真人已接管，未派发操作")
         if action.get("action")=="native_state":
             screen.invoke_state(target,evidence,action["state_op"],action["desired_state"])
@@ -3175,6 +3186,7 @@ class App:
             self.replan_count=0
             if self.steps is not None:self.step_index+=1
             self.update_task_progress("verifying","输入已派发；等待新画面核验")
+            self.ui.show_hud()
             self.root.after(650,self.take_if_current,self.generation)
         except (StaleObservation,screen.StaleControl) as e:
             # StaleObservation and StaleControl explicitly mean pre-dispatch

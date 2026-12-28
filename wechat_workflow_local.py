@@ -6,7 +6,7 @@ Only newly observed incoming chat bubbles can trigger a next draft.
 """
 from dataclasses import dataclass
 import time
-from PIL import ImageChops
+from PIL import ImageChops,ImageStat
 import wechat_ui_local as ui
 from desktop_control_local import ControlBlocked,Reobserve,PossiblyDispatched
 
@@ -28,18 +28,18 @@ def _header(obs,recipient,full=None):
 
 def _label(h):return h.get("full_title") or h.get("text")
 
-def _fresh(desktop,reader,attempts=6,interval=.2):
+def _fresh(desktop,reader,attempts=6,interval=.2,label="控件"):
     for i in range(attempts):
         if desktop.stop():raise ControlBlocked("任务已停止")
         obs=desktop.observe();value=reader(obs)
         if value:return obs,value
         if i+1<attempts:time.sleep(interval)
-    raise ControlBlocked("当前真实画面未取得一致的控件证据")
+    raise ControlBlocked("当前真实画面未取得一致的"+label+"证据")
 
-def _step(desktop,reader,dispatch,attempts=3):
+def _step(desktop,reader,dispatch,attempts=3,label="控件"):
     """Reobserve only before a known undispatched action. Never replay unknown."""
     for _ in range(attempts):
-        obs,value=_fresh(desktop,reader)
+        obs,value=_fresh(desktop,reader,label=label)
         try:dispatch(obs,value);return value
         except Reobserve:continue
     raise ControlBlocked("真人接管或控件连续变化，未执行此步骤")
@@ -47,22 +47,22 @@ def _step(desktop,reader,dispatch,attempts=3):
 def open_contact(desktop,recipient,progress):
     first=desktop.observe();header=_header(first,recipient)
     if header:
-        _,second=_fresh(desktop,lambda o:_header(o,recipient,_label(header)))
+        _,second=_fresh(desktop,lambda o:_header(o,recipient,_label(header)),label="聊天标题")
         return _label(second)
     progress("识别微信真实搜索框")
     # A pre-existing exact query is permitted; an unrelated active field is
     # not overwritten (so Ctrl+A never guesses the focused widget).
     query=ui.observe_query(first.frame,first.box,recipient)
     if not query:
-        placeholder=_step(desktop,lambda o:ui.observe_search_placeholder(o.frame,o.box),lambda o,v:desktop.click(o,v["rect"],"搜索框"))
+        placeholder=_step(desktop,lambda o:ui.observe_search_placeholder(o.frame,o.box),lambda o,v:desktop.click(o,v["rect"],"搜索框"),label="搜索框")
         progress("已点击搜索，核验真实空搜索输入区")
-        _step(desktop,lambda o:ui.observe_search_active(o.frame,o.box,placeholder),lambda o,v:desktop.type(o,recipient))
-        _fresh(desktop,lambda o:ui.observe_query(o.frame,o.box,recipient),attempts=5,interval=.35)
+        _step(desktop,lambda o:ui.observe_search_active(o.frame,o.box,placeholder),lambda o,v:desktop.type(o,recipient),label="已聚焦的空搜索框")
+        _fresh(desktop,lambda o:ui.observe_query(o.frame,o.box,recipient),attempts=5,interval=.35,label="搜索文字")
     progress("从真实联系人区域查找唯一匹配昵称")
-    contact=_step(desktop,lambda o:ui.observe_contact(o.frame,o.box,recipient) if ui.observe_query(o.frame,o.box,recipient) else None,lambda o,v:desktop.click(o,v["rect"],"联系人"))
-    _,header1=_fresh(desktop,lambda o:_header(o,recipient),attempts=6,interval=.35)
+    contact=_step(desktop,lambda o:ui.observe_contact(o.frame,o.box,recipient) if ui.observe_query(o.frame,o.box,recipient) else None,lambda o,v:desktop.click(o,v["rect"],"联系人"),label="唯一联系人")
+    _,header1=_fresh(desktop,lambda o:_header(o,recipient),attempts=6,interval=.35,label="聊天标题")
     full=_label(header1)
-    _,header2=_fresh(desktop,lambda o:_header(o,recipient,full))
+    _,header2=_fresh(desktop,lambda o:_header(o,recipient,full),label="聊天标题")
     if not _checked(_label(header2),full):raise ControlBlocked("聊天标题不一致，未输入正文")
     progress("已进入并独立回读正确聊天的真实标题")
     return full
@@ -88,18 +88,52 @@ def _draft_composer(obs,recipient,full,body):
     if ui.observe_draft(obs.frame,obs.box,parts[2],body):return parts
     return None
 
+def _same_editor_context(before,after,parts):
+    # The title and button were each independently OCR-verified on the
+    # click frame. Fast blink sampling rechecks their actual pixels and
+    # the same exact HWND, version, geometry before trusting that anchor.
+    if not hasattr(before.frame,"crop") or not hasattr(after.frame,"crop"):return False
+    if before.box!=after.box or before.frame.size!=after.frame.size:return False
+    for name in ("hwnd","version","identity"):
+        if getattr(before,name,None)!=getattr(after,name,None):return False
+    for part in parts[:2]:
+        rect=tuple(part["rect"])
+        if max(ImageStat.Stat(ImageChops.difference(before.frame.crop(rect),after.frame.crop(rect))).mean)>2:return False
+    return True
+
+def _fast_caret(desktop,anchor,parts):
+    if not hasattr(anchor.frame,"crop"):return None
+    for _ in range(16):
+        if desktop.stop():raise ControlBlocked("任务已停止")
+        obs=desktop.observe()
+        if not _same_editor_context(anchor,obs,parts):return None
+        # Cheap local pixel sampling finds the *on* phase of the blinking
+        # caret. Only then run the full blank-field/OCR proof.
+        if ui._caret_geometry(obs.frame,parts[2]["caret_rect"]) and ui.observe_caret(obs.frame,obs.box,parts[2]):
+            return obs
+        time.sleep(.055)
+    return None
+
 def prepare_draft(desktop,recipient,full,body,progress):
     if not isinstance(body,str) or not body.strip() or len(body)>1200 or any(c in body for c in "\r\n\t"):
         raise ControlBlocked("只允许明确的非空单行正文，不猜测或拆分发送")
+    anchor=[]
     def click_editor(o,parts):
         x,y=parts[2]["point"];desktop.click(o,(x-5,y-5,x+6,y+6),"空编辑区")
-    _step(desktop,lambda o:_empty_composer(o,recipient,full),click_editor)
-    progress("核对当前编辑区为空，并确认真实光标")
+        anchor[:] = [o,parts]
+    progress("识别已确认会话中的真实空编辑区")
+    _step(desktop,lambda o:_empty_composer(o,recipient,full),click_editor,label="可安全输入的空编辑区")
+    progress("核对当前编辑区为空，并快速采样闪烁光标")
     def caret(o):
         parts=_composer(o,recipient,full)
-        if parts and ui.observe_empty(o.frame,o.box,parts[2]) and ui.observe_caret(o.frame,o.box,parts[2]):return parts
+        if parts and ui.observe_caret(o.frame,o.box,parts[2]):return parts
         return None
-    _step(desktop,caret,lambda o,v:desktop.type(o,body))
+    focused=_fast_caret(desktop,*anchor) if anchor else None
+    sent=False
+    if focused:
+        try:desktop.type(focused,body);sent=True
+        except Reobserve:pass # No input dispatched, require fresh proof.
+    if not sent:_step(desktop,caret,lambda o,v:desktop.type(o,body),label="已聚焦编辑区光标")
     # Multiple fresh captures allow a blinking caret to disappear. Never
     # trim any punctuation that might be part of the actual text.
     try:
@@ -116,7 +150,7 @@ def prepare_draft(desktop,recipient,full,body,progress):
         def visible(o):
             p=_composer(o,recipient,full)
             return p if p and hasattr(o.frame,"crop") and not ui.observe_empty(o.frame,o.box,p[2]) else None
-        obs,parts=_fresh(desktop,visible,attempts=3)
+        obs,parts=_fresh(desktop,visible,attempts=3,label="实际草稿截图")
         rect=parts[2]["rect"]
         progress("已在正确会话输入草稿，OCR文字未完全一致；需你核对实际截图后确认")
         return {"verified":False,"rect":rect,"image":obs.frame.crop(rect)}
@@ -168,7 +202,7 @@ def send_once(desktop,recipient,full,body,receipt,approve,progress):
         parts,before=value
         desktop.click(o,parts[1]["rect"],"发送按钮")
     # Any PossiblyDispatched exception escapes; never re-send.
-    _step(desktop,ready,dispatch)
+    _step(desktop,ready,dispatch,label="确认后的原收件人、草稿和发送按钮")
     progress("已派发一次发送点击，核验真实消息气泡")
     if before is None:return True,[],False
     def verify(o):

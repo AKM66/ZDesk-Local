@@ -97,6 +97,30 @@ class WorkflowTests(unittest.TestCase):
         c=a.copy();ImageDraw.Draw(c).rectangle((28,22,37,34),fill="black")
         self.assertFalse(f._visual_unchanged(a,c))
         self.assertFalse(f._visual_unchanged(a,a.resize((100,100))))
+    def test_fast_caret_fresh_pixels_identity_and_blink(self):
+        from PIL import Image,ImageDraw
+        from types import SimpleNamespace
+        blank=Image.new("RGB",(800,600),"white")
+        active=blank.copy();ImageDraw.Draw(active).line((40,100,40,130),fill="black")
+        parts=({"rect":(20,20,90,45)},{"rect":(600,530,690,560)},{"caret_rect":(30,80,80,150)})
+        def capture(frame,version=1):return SimpleNamespace(frame=frame,box=(0,0,800,600),hwnd=3,version=version,identity=(3,"wechat"))
+        origin=capture(blank);fresh=capture(active)
+        self.assertTrue(f._same_editor_context(origin,fresh,parts))
+        self.assertFalse(f._same_editor_context(origin,capture(active,2),parts))
+        altered=active.copy();ImageDraw.Draw(altered).rectangle((20,20,89,44),fill="black")
+        self.assertFalse(f._same_editor_context(origin,capture(altered),parts))
+        desk=SimpleNamespace(stop=lambda:False,observe=iter([origin,fresh]).__next__)
+        with patch.object(f.ui,"observe_caret",return_value={"empty":True}),patch.object(f.time,"sleep"):
+            self.assertIs(f._fast_caret(desk,origin,parts),fresh)
+    def test_fast_caret_rejects_changed_foreground_version(self):
+        from PIL import Image
+        frame=Image.new("RGB",(800,600),"white")
+        before=SimpleNamespace(frame=frame,box=(0,0,800,600),hwnd=3,version=1,identity=(3,"wechat"))
+        after=SimpleNamespace(frame=frame,box=(0,0,800,600),hwnd=3,version=2,identity=(3,"wechat"))
+        desk=SimpleNamespace(stop=lambda:False,observe=lambda:after)
+        with patch.object(f.ui,"observe_caret") as verify:
+            self.assertIsNone(f._fast_caret(desk,before,({"rect":RECT},{"rect":RECT},{"caret_rect":RECT})))
+            verify.assert_not_called()
     def test_taskbar_uses_unique_exact_single_running_button(self):
         a={"role":"Button","text":"微信 - 1 个运行窗口 已固定","rect":RECT,"invokable":True}
         self.assertIs(d.taskbar_match([a],["微信"]),a)
