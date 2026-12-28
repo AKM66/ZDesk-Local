@@ -1,4 +1,4 @@
-﻿$ErrorActionPreference='Stop'
+$ErrorActionPreference='Stop'
 $ProgressPreference='SilentlyContinue'
 [Console]::InputEncoding=[Text.UTF8Encoding]::new($false)
 [Console]::OutputEncoding=[Text.UTF8Encoding]::new($false)
@@ -49,6 +49,18 @@ try {
             $a=$r.Recognize([TimeSpan]::FromSeconds(5))
             $out=Convert-Result $a
         } finally {$r.Dispose()}
+    } elseif($req.kind -eq 'transcribe_pcm') {
+        if ([string]$req.text -and ([string]$req.text).Length -gt 690000) {throw 'Invalid PCM length'}
+        $raw=[Convert]::FromBase64String([string]$req.text)
+        if ($raw.Length -gt 512000 -or ($raw.Length % 2) -ne 0) {throw 'Invalid PCM length'}
+        $r=New-Recognizer
+        $m=[IO.MemoryStream]::new([byte[]]$raw,$false)
+        try {
+            $format=[System.Speech.AudioFormat.SpeechAudioFormatInfo]::new(16000,[System.Speech.AudioFormat.AudioBitsPerSample]::Sixteen,[System.Speech.AudioFormat.AudioChannel]::Mono)
+            $r.SetInputToAudioStream($m,$format)
+            $a=$r.Recognize([TimeSpan]::FromSeconds(16))
+            $out=Convert-Result $a
+        } finally {$r.Dispose();$m.Dispose()}
     } elseif($req.kind -eq 'speak') {
         $s=New-Voice
         try {

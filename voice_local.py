@@ -1,5 +1,8 @@
 """Local-only Windows Chinese speech. No audio recording files or cloud APIs."""
 import file_permissions as permissions
+import ptt_local
+import array
+import math
 import base64
 import json
 import os
@@ -370,7 +373,7 @@ class VoiceBackend:
                     self._worker_pid=pid
                     if pid!=p.pid:self._worker_handle=_worker_handle(pid)
             payload=(json.dumps({"id":request_id,"kind":kind,"text":text},ensure_ascii=False)+"\n").encode("utf-8")
-            if len(payload)>16384:raise RuntimeError("语音请求过长")
+            if len(payload)>(720000 if kind=="transcribe_pcm" else 16384):raise RuntimeError("语音请求过长")
             # One bounded write and one response. All cancellations retire the
             # process; a late result from a previous process cannot be reused.
             p.stdin.write(payload);p.stdin.flush()
@@ -406,10 +409,10 @@ class VoiceBackend:
             if command:
                 try:
                     # Includes bounded endpoint timeout and cold model loading.
-                    neural_timeout=max(timeout,35 if kind=="recognize" else 45)
+                    neural_timeout=max(timeout,35 if kind in ("recognize","transcribe_pcm") else 45)
                     result=self._run_neural(command,kind,text,neural_timeout,generation,cancelled)
                     result["backend"]="neural"
-                    if kind=="recognize":
+                    if kind in ("recognize","transcribe_pcm"):
                         result["confidence"]=None
                         result["grammar"]="neural"
                     return result
@@ -433,6 +436,30 @@ class VoiceBackend:
                     self._listen_after=max(self._listen_after,time.monotonic()+self._audio_tail_seconds)
             self._serial.release()
 
+    def push_to_talk(self,released,cancelled=lambda:False,ready=lambda:None):
+        """Capture in RAM until release, then decode without reopening the mic."""
+        with self._lock:
+            generation=self._generation
+            self._check(generation,cancelled)
+        while not self._serial.acquire(timeout=.04):
+            with self._lock:self._check(generation,cancelled)
+            if released.is_set():return {"text":"","listen_outcome":"silence"}
+        try:
+            self._wait_audio_release("recognize",generation,cancelled)
+            def aborted():
+                with self._lock:return self._disposed or generation!=self._generation or cancelled()
+            pcm,status=ptt_local.capture_pcm(released,aborted,ready)
+            with self._lock:self._check(generation,cancelled)
+        finally:self._serial.release()
+        if status!="speech" or not pcm:return {"text":"","listen_outcome":status}
+        samples=array.array("h",pcm)
+        # Do not send silence or very short presses into a generative decoder.
+        if len(samples)<ptt_local.RATE//8 or math.sqrt(sum(x*x for x in samples)/len(samples))<65:
+            return {"text":"","listen_outcome":"silence"}
+        encoded=base64.b64encode(pcm).decode("ascii")
+        result=self.call("transcribe_pcm",encoded,cancelled,timeout=35)
+        result["speech_seconds"]=len(samples)/ptt_local.RATE
+        return result
     def recognize(self,cancelled=lambda:False):
         return self.call("recognize",cancelled=cancelled,timeout=25)
     def speak(self,text,cancelled=lambda:False):

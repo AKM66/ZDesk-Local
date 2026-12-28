@@ -698,7 +698,7 @@ class Overlay:
         self.voice_state=state
         active=state!="off"
         self.icon_state(self.app.voice_button,active,self.voice_hint(state))
-        labels={"listening":"● 正在监听 · 本地麦克风","thinking":"● 正在思考 / 执行","speaking":"● 本地语音播报","review":"◇ 请检查识别文字并发送"}
+        labels={"ptt_starting":"● 正在打开麦克风，继续按住","ptt_recording":"● 正在录音 · 松开结束","ptt_decoding":"● 已松开 · 本地识别中","listening":"● 正在监听 · 本地麦克风","thinking":"● 正在思考 / 执行","speaking":"● 本地语音播报","review":"◇ 请检查识别文字并发送"}
         task=getattr(self,"task_snapshot",None)
         if task and not task.terminal and (self.busy or task.phase=="paused"):
             self.state_text.set(task.compact())
@@ -721,36 +721,52 @@ class Overlay:
             self.hide_hud()
         self._sync_task_controls()
     def voice_hint(self,state):
-        hint="打断播报并继续聆听" if state=="speaking" else "停止语音对话" if state!="off" else "开启语音对话"
-        return hint+"（窗口内 Ctrl+Alt+空格）"
+        hint="打断播报" if state=="speaking" else "停止语音对话" if state!="off" else "开启连续语音对话"
+        return hint+"（窗口内按住 Alt+空格说话，松开结束）"
     def bind_voice_shortcut(self):
-        # A private Tk binding, ahead of Text/Button class handlers. No
-        # RegisterHotKey, key hook or background polling for voice.
+        # Private Tk binding before Text/Button class handlers; no global hook.
         tag="ZDeskVoiceShortcut"
-        self.root.bind_class(tag,"<Control-Alt-KeyPress-space>",self.voice_hotkey)
-        self.root.bind_class(tag,"<KeyRelease-space>",self.release_voice_hotkey)
-        self.root.bind_class(tag,"<FocusOut>",self.release_voice_hotkey)
+        self.root.bind_class(tag,"<Alt-KeyPress-space>",self.voice_hotkey)
+        for key in ("space","Alt_L","Alt_R"):
+            self.root.bind_class(tag,"<KeyRelease-"+key+">",self.release_voice_hotkey)
+        self.root.bind_class(tag,"<FocusOut>",self.voice_focus_out)
         def attach(widget):
             widget.bindtags((tag,)+tuple(t for t in widget.bindtags() if t!=tag))
             for child in widget.winfo_children():
                 if child.winfo_toplevel()==self.root:attach(child)
         attach(self.root)
+    def voice_window_active(self):
+        return (not self.user_hidden and self.root.state()=="normal" and self.settings_window is None
+                and USER.GetForegroundWindow()==USER.GetAncestor(self.root.winfo_id(),2))
+    def voice_focus_out(self,event=None):
+        def check():
+            if self._voice_hotkey_down and not self.voice_window_active():
+                self._voice_hotkey_down=False
+                self.app.cancel_push_to_talk()
+        self.root.after_idle(check)
     def release_voice_hotkey(self,event=None):
+        if not getattr(self,"_voice_hotkey_down",False):return
         self._voice_hotkey_down=False
+        if self.voice_window_active():self.app.end_push_to_talk()
+        else:self.app.cancel_push_to_talk()
+        return "break"
     def voice_hotkey(self,event):
-        # Only a focused, visible ZDesk main window can start voice.
-        if (event.widget.winfo_toplevel()!=self.root or self.user_hidden
-                or self.root.state()!="normal" or self.settings_window is not None
-                or USER.GetForegroundWindow()!=USER.GetAncestor(self.root.winfo_id(),2)):
-            return
+        if event.widget.winfo_toplevel()!=self.root or not self.voice_window_active():return
+        if int(getattr(event,"state",0))&0x5:return  # Ctrl/Shift are not this chord
         if self._voice_hotkey_down:return "break"
         self._voice_hotkey_down=True
-        if self.voice_state!="off" or getattr(self.app,"voice_enabled",False):
-            self.app.toggle_voice()
-        elif self._has_active_task():
-            self.app.log("任务正在进行，完成或停止后再开启语音。")
-        else:self.app.toggle_voice()
+        if self.app.begin_push_to_talk():
+            self.root.after(40,self.watch_voice_hold)
         return "break"
+    def watch_voice_hold(self):
+        if not getattr(self,"_voice_hotkey_down",False):return
+        if not self.voice_window_active():
+            self._voice_hotkey_down=False;self.app.cancel_push_to_talk();return
+        if not getattr(self.app,"voice_ptt",False):
+            return
+        if not (USER.GetAsyncKeyState(0x12)&0x8000 and USER.GetAsyncKeyState(0x20)&0x8000):
+            self.release_voice_hotkey();return
+        self.root.after(40,self.watch_voice_hold)
     def poll_hotkey(self):
         try:
             while True:

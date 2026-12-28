@@ -21,7 +21,7 @@ class VoiceHotkeyTests(unittest.TestCase):
         o.voice_state="off";o.app.voice_enabled=False;o.busy=False;o.task_snapshot=None
         o._voice_hotkey_down=False
         widget=MagicMock();widget.winfo_toplevel.return_value=o.root
-        return o,SimpleNamespace(widget=widget)
+        return o,SimpleNamespace(widget=widget,state=0)
 
     def press(self,o,event,foreground=101):
         with patch.object(ui.USER,"GetForegroundWindow",return_value=foreground),patch.object(ui.USER,"GetAncestor",return_value=101):
@@ -34,32 +34,37 @@ class VoiceHotkeyTests(unittest.TestCase):
         self.assertIsNone(self.press(o,e))
         o.user_hidden=False;o.root.state.return_value="withdrawn"
         self.assertIsNone(self.press(o,e))
-        o.app.toggle_voice.assert_not_called()
+        o.app.begin_push_to_talk.assert_not_called()
 
     def test_active_window_slows_repeat_and_preserves_input(self):
         o,e=self.fixture()
         self.assertEqual(self.press(o,e),"break")
         self.assertEqual(self.press(o,e),"break")
-        o.app.toggle_voice.assert_called_once()
-        o.release_voice_hotkey()
+        o.app.begin_push_to_talk.assert_called_once()
+        with patch.object(o,"voice_window_active",return_value=True):o.release_voice_hotkey()
+        o.app.end_push_to_talk.assert_called_once()
         self.assertEqual(self.press(o,e),"break")
-        self.assertEqual(o.app.toggle_voice.call_count,2)
+        self.assertEqual(o.app.begin_push_to_talk.call_count,2)
         o.app.goal.delete.assert_not_called()
 
-    def test_busy_settings_other_toplevel_do_not_start(self):
-        o,e=self.fixture();o.busy=True
-        self.assertEqual(self.press(o,e),"break")
-        o.release_voice_hotkey();o.busy=False;o.settings_window=MagicMock()
+    def test_settings_other_toplevel_do_not_start(self):
+        o,e=self.fixture();o.settings_window=MagicMock()
         self.assertIsNone(self.press(o,e))
         o.settings_window=None;e.widget.winfo_toplevel.return_value=MagicMock()
         self.assertIsNone(self.press(o,e))
-        o.app.toggle_voice.assert_not_called()
+        o.app.begin_push_to_talk.assert_not_called()
 
-    def test_active_voice_calls_existing_stop_or_interrupt(self):
-        for state in ("listening","speaking","thinking"):
-            o,e=self.fixture();o.voice_state=state;o.app.voice_enabled=True
-            self.assertEqual(self.press(o,e),"break")
-            o.app.toggle_voice.assert_called_once()
+    def test_release_focus_loss_cancels_instead_of_submitting(self):
+        o,e=self.fixture();self.press(o,e)
+        with patch.object(o,"voice_window_active",return_value=False):o.release_voice_hotkey()
+        o.app.cancel_push_to_talk.assert_called_once()
+        o.app.end_push_to_talk.assert_not_called()
+
+    def test_ctrl_alt_or_shift_alt_does_not_start(self):
+        o,e=self.fixture()
+        for state in (4,1):
+            e.state=state;self.assertIsNone(self.press(o,e))
+        o.app.begin_push_to_talk.assert_not_called()
 
     def test_real_tk_binding_precedes_text_class_without_global_registration(self):
         try:root=tk.Tk()
@@ -74,7 +79,7 @@ class VoiceHotkeyTests(unittest.TestCase):
                 o.bind_voice_shortcut()
             register.assert_not_called()
             self.assertEqual(field.bindtags()[0],"ZDeskVoiceShortcut")
-            self.assertTrue(root.bind_class("ZDeskVoiceShortcut","<Control-Alt-KeyPress-space>"))
+            self.assertTrue(root.bind_class("ZDeskVoiceShortcut","<Alt-KeyPress-space>"))
             popup=tk.Toplevel(root);other=tk.Text(popup)
             self.assertNotIn("ZDeskVoiceShortcut",other.bindtags())
         finally:root.destroy()

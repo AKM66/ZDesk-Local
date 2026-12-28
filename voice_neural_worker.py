@@ -8,6 +8,7 @@ speak has no input stream. The caller can terminate this entire process at once.
 The selftest operation uses synthesized speech, never an audio device.
 """
 import argparse
+import base64
 import json
 import os
 import re
@@ -197,6 +198,34 @@ def capture_once(root,runtime=None):
         runtime.reset_audio()
 
 
+def transcribe_pcm(runtime,encoded):
+    """Decode only the explicitly held PCM buffer; VAD never touches a device."""
+    import numpy as np
+    if not isinstance(encoded,str) or len(encoded)>690000:raise ValueError("invalid PCM")
+    raw=base64.b64decode(encoded,validate=True)
+    if len(raw)>RATE*2*16 or len(raw)%2:raise ValueError("invalid PCM length")
+    samples=np.frombuffer(raw,dtype="<i2").astype(np.float32)/32768
+    if len(samples)<RATE//8:return {"text":"","listen_outcome":"silence","speech_segments":0}
+    vad=runtime.vad()
+    segments=[]
+    try:
+        padded=np.concatenate((samples,np.zeros(RATE,np.float32)))
+        for i in range(0,len(padded),WINDOW):
+            block=padded[i:i+WINDOW]
+            if len(block)<WINDOW:block=np.pad(block,(0,WINDOW-len(block)))
+            vad.accept_waveform(block)
+        vad.flush()
+        while not vad.empty():
+            segment=np.asarray(vad.front.samples,dtype=np.float32).copy()
+            vad.pop()
+            if len(segment):segments.append(segment)
+        if not segments:return {"text":"","listen_outcome":"silence","speech_segments":0}
+        # Decode the whole captured utterance, retaining natural pauses.
+        text=transcribe(runtime.asr(),samples)
+        return {"text":text,"listen_outcome":"speech" if text else "unclear","speech_segments":len(segments)}
+    finally:runtime.reset_audio()
+
+
 def synthesize(root,text,runtime=None):
     import numpy as np
     if not isinstance(text,str) or not text.strip() or len(text)>850:
@@ -284,7 +313,7 @@ def selftest(root,runtime=None):
             "confidence":None}
 
 
-MAX_REQUEST=16384
+MAX_REQUEST=720000
 
 def dispatch(runtime,request):
     out={"ok":False,"backend":"neural","worker_pid":os.getpid()}
@@ -295,8 +324,11 @@ def dispatch(runtime,request):
             if type(request_id) is not int or request_id<1:raise ValueError("invalid request id")
             out["id"]=request_id
         kind=request.get("kind")
+        if kind!="transcribe_pcm" and len(json.dumps(request,ensure_ascii=False).encode("utf-8"))>16384:raise ValueError("request too large")
         if kind=="recognize":
             out.update(capture_once(runtime.root,runtime),confidence=None,grammar="neural")
+        elif kind=="transcribe_pcm":
+            out.update(transcribe_pcm(runtime,request.get("text")),confidence=None,grammar="neural")
         elif kind=="speak":
             speak(runtime.root,request.get("text",""),runtime)
         elif kind=="probe":

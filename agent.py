@@ -585,6 +585,8 @@ class App:
         self.voice_enabled=False
         self.voice_state='off'
         self.voice_token=0
+        self.voice_ptt=False
+        self.ptt_release=None
         self.task_active=False
         self.ui=Overlay(self,root)
         self.chat_append("桌助：你好！可以直接聊天，或输入一句话让我操作电脑。\n\n","assistant")
@@ -598,8 +600,45 @@ class App:
     def voice_set_state(self,state):
         self.voice_state=state
         self.ui.set_voice_state(state)
+    def begin_push_to_talk(self):
+        if self.ui.busy or self.ui._has_active_task() and not self.voice_enabled:
+            self.log("任务正在进行，请完成或停止后再说话。");return False
+        if self.goal.get("1.0","end").strip():
+            self.log("请先发送或清空当前输入。");return False
+        if self.voice_enabled:
+            if self.voice_state not in ("speaking","listening"):return False
+            self.stop_voice(quiet=True)
+        self.voice_enabled=True;self.voice_ptt=True;self.voice_token+=1
+        token=self.voice_token
+        released=threading.Event();self.ptt_release=released
+        self.voice_set_state("ptt_starting")
+        def ready():
+            try:self.root.after(0,self.ptt_ready,token)
+            except Exception:pass
+        def worker():
+            try:
+                result=self.voice_backend.push_to_talk(released,lambda:token!=self.voice_token or not self.voice_enabled,ready)
+                self.root.after(0,self.voice_result,token,result,None)
+            except voice_local.VoiceCancelled:pass
+            except Exception as exc:
+                try:self.root.after(0,self.voice_result,token,None,str(exc))
+                except Exception:pass
+        threading.Thread(target=worker,daemon=True).start()
+        return True
+    def ptt_ready(self,token):
+        if token==self.voice_token and self.voice_ptt and self.ptt_release is not None and not self.ptt_release.is_set():
+            self.voice_set_state("ptt_recording")
+    def end_push_to_talk(self):
+        released=getattr(self,"ptt_release",None)
+        if getattr(self,"voice_ptt",False) and released is not None and not released.is_set():
+            released.set()
+            self.voice_set_state("ptt_decoding")
+    def cancel_push_to_talk(self):
+        if getattr(self,"voice_ptt",False) and self.voice_state in ("ptt_starting","ptt_recording"):
+            self.stop_voice(quiet=True)
     def toggle_voice(self):
         if self.voice_enabled:
+            if getattr(self,"voice_ptt",False):self.stop_voice();return
             if self.voice_state=="speaking":
                 self.voice_token+=1
                 self.voice_backend.cancel()
@@ -616,10 +655,13 @@ class App:
         if self.goal.get("1.0","end").strip():
             self.log("请先发送或清空当前输入，再开启语音。")
             return
-        self.voice_enabled=True;self.voice_token+=1
+        self.voice_enabled=True;self.voice_ptt=False;self.voice_token+=1
         self.voice_listen(self.voice_token)
     def stop_voice(self,quiet=False):
         self.voice_enabled=False;self.voice_token+=1
+        released=getattr(self,"ptt_release",None)
+        if released is not None:released.set()
+        self.ptt_release=None;self.voice_ptt=False
         self.voice_backend.stop()
         self.voice_set_state("off")
         if not quiet:self.log("语音模式已关闭，麦克风已停止。")
@@ -628,7 +670,7 @@ class App:
             self.finish("已通过 F8 停止。")
         self.root.after(100,self.voice_guard)
     def voice_listen(self,token):
-        if token!=self.voice_token or not self.voice_enabled or self.ui.busy:return
+        if token!=self.voice_token or not self.voice_enabled or self.ui.busy or getattr(self,"voice_ptt",False):return
         if self.root.state()=="withdrawn":self.stop_voice(quiet=True);return
         if self.goal.get("1.0","end").strip():
             self.voice_set_state("review");return
@@ -648,6 +690,7 @@ class App:
         if token!=self.voice_token or not self.voice_enabled:return
         if error:
             self.stop_voice(quiet=True);self.log("语音未能启动："+error);self.ui.reply_text.set(error[:85]);return
+        if getattr(self,"voice_ptt",False):self.ptt_release=None
         if self.goal.get("1.0","end").strip():
             # Never replace an unsent typed draft with speech.
             self.voice_set_state("review");return
@@ -657,7 +700,9 @@ class App:
             if reason in ("unclear","too_long"):
                 message="没听清，请重说。" if reason=="unclear" else "语句过长，本次未执行，请分段重说。"
                 self.ui.reply_text.set(message);self.log(message)
-            self.root.after(450,self.voice_listen,token);return
+            if getattr(self,"voice_ptt",False):self.stop_voice(quiet=True)
+            else:self.root.after(450,self.voice_listen,token)
+            return
         if disposition=="stop":
             self.finish("已停止。");return
         self.goal.insert("1.0",text)
@@ -669,13 +714,16 @@ class App:
         self.start_chat()
     def voice_prepare(self):
         if not self.voice_enabled:return
+        if self.voice_state in ("ptt_starting","ptt_recording","ptt_decoding"):
+            self.stop_voice(quiet=True);return
         if self.voice_state in ("listening","speaking"):
             self.voice_token+=1;self.voice_backend.cancel()
         self.voice_set_state("thinking")
     def voice_after(self,text,resume=True):
         if not self.voice_enabled:return
         if not text:
-            if resume:self.root.after(250,self.voice_listen,self.voice_token)
+            if resume and getattr(self,"voice_ptt",False):self.stop_voice(quiet=True)
+            elif resume:self.root.after(250,self.voice_listen,self.voice_token)
             else:self.voice_set_state("review")
             return
         token=self.voice_token
@@ -692,7 +740,8 @@ class App:
         if token!=self.voice_token or not self.voice_enabled:return
         if error:
             self.stop_voice(quiet=True);self.log("播报未完成："+error);return
-        if resume:
+        if resume and getattr(self,"voice_ptt",False):self.stop_voice(quiet=True)
+        elif resume:
             self.root.after(350,self.voice_listen,token)
         else:self.voice_set_state("review")
     def track_window(self):
