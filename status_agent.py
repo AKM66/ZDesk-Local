@@ -36,7 +36,7 @@ def _status(text):
     return None
 
 def _readable(t):
-    return t.get("source")=="ocr" and t.get("role") in {"line","region","phrase"} or t.get("source")=="uia" and t.get("role") not in screen.INTERACTIVE
+    return screen.trustworthy_observation(t) and (t.get("source")=="ocr" and t.get("role") in {"line","region","phrase"} or t.get("source")=="uia" and t.get("role") not in screen.INTERACTIVE)
 
 def status_rows(targets,goal):
     """Literal observable evidence only, same-label rows or unique adjacent values.

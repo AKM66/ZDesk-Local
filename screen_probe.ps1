@@ -29,7 +29,7 @@ public static class ZDeskForeground {
             try {
                 if ((@($e.GetRuntimeId()) -join ',') -eq $rid) { $match=$e; break }
                 $child=$walker.GetFirstChild($e);$siblings=0
-                while ($null -ne $child -and $siblings -lt 120 -and $queue.Count -lt 500){
+                while ($null -ne $child -and $siblings -lt 300 -and $queue.Count -lt 500){
                     $queue.Enqueue($child);$siblings++;$child=$walker.GetNextSibling($child)
                 }
             } catch {}
@@ -107,7 +107,7 @@ public static class ZDeskForeground {
     exit
 }
 
-$out = [ordered]@{uia=@(); ocr=@(); errors=@(); ocr_language=''}
+$out = [ordered]@{uia=@(); ocr=@(); ocr_batches=@(); errors=@(); ocr_language='';uia_scan=$null}
 $uia = [Collections.Generic.List[object]]::new()
 $ocr = [Collections.Generic.List[object]]::new()
 try {
@@ -117,10 +117,10 @@ try {
         $walker = [Windows.Automation.TreeWalker]::ControlViewWalker
         $queue = [Collections.Generic.Queue[object]]::new()
         if ($null -ne $root) { $queue.Enqueue($root) }
-        $seen = 0
+        $seen = 0;$siblingCapped=$false
         $timer = [Diagnostics.Stopwatch]::StartNew()
         $controls = @('Button','MenuItem','Edit','ComboBox','CheckBox','RadioButton','Hyperlink','TabItem','TreeItem','ListItem','DataItem','Text','Document','SplitButton','Slider','Spinner','ToggleButton','Group')
-        while ($queue.Count -gt 0 -and $seen -lt 650 -and $uia.Count -lt 140 -and $timer.ElapsedMilliseconds -lt 1800) {
+        while ($queue.Count -gt 0 -and $seen -lt 650 -and $timer.ElapsedMilliseconds -lt 1800) {
             $e = $queue.Dequeue(); $seen++
             try {
                 $c = $e.Current
@@ -188,7 +188,7 @@ try {
                         }
                         $runtime=@();$invokable=$false;$value='';$valueKnown=$false;$automationId='';$className=[string]$c.ClassName
                         try { $runtime=@($e.GetRuntimeId()); $automationId=[string]$c.AutomationId } catch {}
-                        try { $ip=$null;$invokable=$e.TryGetCurrentPattern([Windows.Automation.InvokePattern]::Pattern,[ref]$ip) } catch {}
+                        if ($role -ne 'Text') {try { $ip=$null;$invokable=$e.TryGetCurrentPattern([Windows.Automation.InvokePattern]::Pattern,[ref]$ip) } catch {}}
                         if ($editable -and $c.HasKeyboardFocus) {
                             try {
                                 $vp2=$null;$tp=$null
@@ -198,23 +198,27 @@ try {
                         }
                         # Native selection and toggle changes are observable even without label changes.
                         $selected=$null;$toggle='';$expanded=''
-                        try {$p=$null;if($e.TryGetCurrentPattern([Windows.Automation.SelectionItemPattern]::Pattern,[ref]$p)){$selected=[bool]$p.Current.IsSelected}}catch{}
-                        try {$p=$null;if($e.TryGetCurrentPattern([Windows.Automation.TogglePattern]::Pattern,[ref]$p)){$toggle=[string]$p.Current.ToggleState}}catch{}
-                        try {$p=$null;if($e.TryGetCurrentPattern([Windows.Automation.ExpandCollapsePattern]::Pattern,[ref]$p)){$expanded=[string]$p.Current.ExpandCollapseState}}catch{}
+                        if ($role -ne 'Text') {
+                            try {$p=$null;if($e.TryGetCurrentPattern([Windows.Automation.SelectionItemPattern]::Pattern,[ref]$p)){$selected=[bool]$p.Current.IsSelected}}catch{}
+                            try {$p=$null;if($e.TryGetCurrentPattern([Windows.Automation.TogglePattern]::Pattern,[ref]$p)){$toggle=[string]$p.Current.ToggleState}}catch{}
+                            try {$p=$null;if($e.TryGetCurrentPattern([Windows.Automation.ExpandCollapsePattern]::Pattern,[ref]$p)){$expanded=[string]$p.Current.ExpandCollapseState}}catch{}
+                        }
                         $uia.Add([ordered]@{source='uia';text=$label.Substring(0,[Math]::Min(100,$label.Length));native_name=$name.Substring(0,[Math]::Min(100,$name.Length)).Trim();label_origin=$origin;native_role=$nativeRole;scroll_vertical=$scrollV;scroll_v_percent=$scrollP;scroll_v_view=$scrollView;class_name=$className.Substring(0,[Math]::Min(80,$className.Length));process_id=[int]$c.ProcessId;selected=$selected;toggle_state=$toggle;expand_state=$expanded;role=$role;rect=@([int]$b.Left,[int]$b.Top,[int]$b.Right,[int]$b.Bottom);focused=[bool]$c.HasKeyboardFocus;editable=$editable;runtime_id=$runtime;invokable=[bool]$invokable;automation_id=$automationId.Substring(0,[Math]::Min(80,$automationId.Length));value=$value.Substring(0,[Math]::Min(300,$value.Length));value_known=[bool]$valueKnown})
                     }
                 }
                 $child=$walker.GetFirstChild($e)
                 $siblings=0
-                while ($null -ne $child -and $siblings -lt 120 -and $queue.Count -lt 500 -and $timer.ElapsedMilliseconds -lt 1800) {
+                while ($null -ne $child -and $siblings -lt 300 -and $queue.Count -lt 500 -and $timer.ElapsedMilliseconds -lt 1800) {
                     $queue.Enqueue($child); $siblings++; $child=$walker.GetNextSibling($child)
                 }
+                if ($null -ne $child) {$siblingCapped=$true}
             } catch {}
         }
+        $out.uia_scan=[ordered]@{seen=$seen;found=$uia.Count;remaining=$queue.Count;elapsed_ms=$timer.ElapsedMilliseconds;truncated=($siblingCapped -or $queue.Count -gt 0 -or $uia.Count -gt 140)}
     }
 } catch { $out.errors += ('UIA: '+$_.Exception.Message) }
 try {
-    if ($req.image) {
+    if ($req.image -or $req.images) {
         Add-Type -AssemblyName System.Runtime.WindowsRuntime
         $null=[Windows.Storage.Streams.InMemoryRandomAccessStream,Windows.Storage.Streams,ContentType=WindowsRuntime]
         $null=[Windows.Graphics.Imaging.BitmapDecoder,Windows.Graphics.Imaging,ContentType=WindowsRuntime]
@@ -229,37 +233,67 @@ try {
         $engine=[Windows.Media.Ocr.OcrEngine]::TryCreateFromUserProfileLanguages()
         if ($null -eq $engine) { throw 'No installed OCR language for this user.' }
         $out.ocr_language=[string]$engine.RecognizerLanguage.LanguageTag
-        $bytes=[Convert]::FromBase64String([string]$req.image)
-        $ms=[IO.MemoryStream]::new($bytes)
-        $ras=[System.IO.WindowsRuntimeStreamExtensions]::AsRandomAccessStream($ms)
-        try {
-            $dec=Await-Result ([Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($ras)) ([Windows.Graphics.Imaging.BitmapDecoder])
-            $bmp=Await-Result ($dec.GetSoftwareBitmapAsync()) ([Windows.Graphics.Imaging.SoftwareBitmap])
+        function Read-OcrImage([string]$payload) {
+            $rows=[Collections.Generic.List[object]]::new()
+            $bytes=[Convert]::FromBase64String($payload)
+            $ms=[IO.MemoryStream]::new($bytes)
+            $ras=[System.IO.WindowsRuntimeStreamExtensions]::AsRandomAccessStream($ms)
             try {
-                $result=Await-Result ($engine.RecognizeAsync($bmp)) ([Windows.Media.Ocr.OcrResult])
-                $lineIndex=0
-                foreach ($line in $result.Lines) {
-                    $lineIndex++
-                    $words=@($line.Words)
-                    if ($words.Count -eq 0) { continue }
-                    $left=[double]::MaxValue; $top=[double]::MaxValue; $right=0.0; $bottom=0.0
-                    foreach ($word in $words) {
-                        $b=$word.BoundingRect
-                        $left=[Math]::Min($left,$b.X); $top=[Math]::Min($top,$b.Y)
-                        $right=[Math]::Max($right,$b.X+$b.Width); $bottom=[Math]::Max($bottom,$b.Y+$b.Height)
-                        if ($ocr.Count -lt 200 -and $word.Text.Length -gt 0) {
-                            $ocr.Add([ordered]@{source='ocr';text=[string]$word.Text;role='word';line_id=$lineIndex;rect=@([int]$b.X,[int]$b.Y,[int]($b.X+$b.Width),[int]($b.Y+$b.Height))})
+                $dec=Await-Result ([Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($ras)) ([Windows.Graphics.Imaging.BitmapDecoder])
+                $bmp=Await-Result ($dec.GetSoftwareBitmapAsync()) ([Windows.Graphics.Imaging.SoftwareBitmap])
+                try {
+                    $result=Await-Result ($engine.RecognizeAsync($bmp)) ([Windows.Media.Ocr.OcrResult])
+                    $lineIndex=0
+                    foreach ($line in $result.Lines) {
+                        $lineIndex++
+                        $words=@($line.Words)
+                        if ($words.Count -eq 0) { continue }
+                        $left=[double]::MaxValue; $top=[double]::MaxValue; $right=0.0; $bottom=0.0
+                        foreach ($word in $words) {
+                            $b=$word.BoundingRect
+                            $left=[Math]::Min($left,$b.X); $top=[Math]::Min($top,$b.Y)
+                            $right=[Math]::Max($right,$b.X+$b.Width); $bottom=[Math]::Max($bottom,$b.Y+$b.Height)
+                            if ($rows.Count -lt 200 -and $word.Text.Length -gt 0) {
+                                $rows.Add([ordered]@{source='ocr';text=[string]$word.Text;role='word';line_id=$lineIndex;rect=@([int]$b.X,[int]$b.Y,[int]($b.X+$b.Width),[int]($b.Y+$b.Height))})
+                            }
                         }
+                        if ($words.Count -gt 1 -and $rows.Count -lt 220 -and $line.Text.Length -le 80) {
+                            $rows.Add([ordered]@{source='ocr';text=[string]$line.Text;role='line';line_id=$lineIndex;rect=@([int]$left,[int]$top,[int]$right,[int]$bottom)})
+                        }
+                        if ($rows.Count -ge 220) { break }
                     }
-                    if ($words.Count -gt 1 -and $ocr.Count -lt 220 -and $line.Text.Length -le 80) {
-                        $ocr.Add([ordered]@{source='ocr';text=[string]$line.Text;role='line';line_id=$lineIndex;rect=@([int]$left,[int]$top,[int]$right,[int]$bottom)})
-                    }
-                    if ($ocr.Count -ge 220) { break }
-                }
-            } finally { $bmp.Dispose() }
-        } finally { $ras.Dispose(); $ms.Dispose() }
+                } finally { $bmp.Dispose() }
+            } finally { $ras.Dispose(); $ms.Dispose() }
+            return [ordered]@{ocr=@($rows.ToArray());error=''}
+        }
+        if ($req.image) {
+            $one=Read-OcrImage ([string]$req.image)
+            foreach ($row in $one.ocr) {$ocr.Add($row)}
+        }
+        if ($req.images) {
+            $batch=[Collections.Generic.List[object]]::new()
+            $images=@($req.images)
+            if ($images.Count -gt 4) {throw 'OCR batch exceeds four crops'}
+            for ($i=0;$i -lt $images.Count;$i++){
+                try {
+                    $one=Read-OcrImage ([string]$images[$i])
+                    $batch.Add([ordered]@{index=$i;ocr=@($one.ocr);error=''})
+                } catch {$batch.Add([ordered]@{index=$i;ocr=@();error=$_.Exception.Message})}
+            }
+            $out.ocr_batches=@($batch.ToArray())
+        }
     }
 } catch { $out.errors += ('OCR: '+$_.Exception.Message) }
-$out.uia=@($uia.ToArray())
+# Dense lists may contain hundreds of plain-text elements before useful
+# controls. Preserve actual focus and interaction controls first while
+# reserving some read-only text for status/field inspection.
+$focused=@($uia | Where-Object {$_.focused})
+$actions=@($uia | Where-Object {-not $_.focused -and $_.role -ne 'Text'})
+$texts=@($uia | Where-Object {-not $_.focused -and $_.role -eq 'Text'})
+$focusCount=[Math]::Min(140,$focused.Count)
+$textCount=[Math]::Min($texts.Count,[Math]::Min(35,140-$focusCount))
+$actionCount=[Math]::Min($actions.Count,140-$focusCount-$textCount)
+$textCount=[Math]::Min($texts.Count,140-$focusCount-$actionCount)
+$out.uia=@($focused | Select-Object -First $focusCount)+@($actions | Select-Object -First $actionCount)+@($texts | Select-Object -First $textCount)
 $out.ocr=@($ocr.ToArray())
 $out | ConvertTo-Json -Depth 6 -Compress

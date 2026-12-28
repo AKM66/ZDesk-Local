@@ -12,7 +12,7 @@ import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from PIL import Image, ImageChops, ImageFilter, ImageGrab, ImageStat
+from PIL import Image, ImageChops, ImageFilter, ImageGrab, ImageStat, ImageOps
 
 USER = ctypes.windll.user32
 USER.GetForegroundWindow.restype = ctypes.c_void_p
@@ -76,6 +76,19 @@ def probe(hwnd, cropped_image=None):
     if not isinstance(data, dict):
         raise RuntimeError("Windows 本地识屏结果非法")
     return data
+
+def probe_batch(images):
+    """Bounded local OCR batch; all image data stays in stdin/memory."""
+    if not 1<=len(images)<=4:raise ValueError("OCR 批次最多四个裁剪")
+    payload={"hwnd":0,"images":[png_b64(im) for im in images]}
+    p=subprocess.run(helper_command(),input=json.dumps(payload),text=True,encoding="utf-8",capture_output=True,timeout=10,
+                     creationflags=getattr(subprocess,"CREATE_NO_WINDOW",0))
+    if p.returncode:raise RuntimeError("本地批量 OCR 助手失败")
+    data=json.loads(p.stdout);rows=data.get("ocr_batches",[])
+    if not isinstance(rows,list) or len(rows)!=len(images) or [x.get("index") for x in rows]!=list(range(len(images))):
+        raise RuntimeError("本地 OCR 批次结果不完整")
+    return rows
+
 
 class StaleControl(RuntimeError):pass
 
@@ -235,9 +248,18 @@ def control_groups(matches):
         else:groups.append([t])
     return groups
 
+def trustworthy_observation(t):
+    """Uncertain evidence may be shown for preview, never automatic action or proof."""
+    return not (t.get("ambiguous") or t.get("clipped") or t.get("ocr_conflicted") or t.get("ocr_variant")=="contrast" or t.get("source")=="region")
+
+
 def unique_observed_control(matches):
+    # Group all matches before filtering: an uncertain second location still
+    # creates ambiguity. A trustworthy native label can corroborate uncertain
+    # OCR at the same physical control, never a different location.
     groups=control_groups(matches)
-    return groups[0][0] if len(groups)==1 else None
+    if len(groups)!=1 or any(t.get("ambiguous") for t in groups[0]):return None
+    return next((t for t in groups[0] if trustworthy_observation(t)),None)
 
 def merge_ocr_cjk(items):
     # WinRT can split each Chinese character into an independent word.
@@ -261,7 +283,8 @@ def merge_ocr_cjk(items):
             if not nxt: break
             w=min(nxt,key=lambda a:a["rect"][0])
             text+=w["text"]; r=[r[0],min(r[1],w["rect"][1]),w["rect"][2],max(r[3],w["rect"][3])]
-            merged.append({"source":"ocr","role":"phrase","text":text,"rect":r,"line_id":left.get("line_id")})
+            merged.append({"source":"ocr","role":"phrase","text":text,"rect":r,"line_id":left.get("line_id"),
+                           "ocr_variant":left.get("ocr_variant","raw"),"ocr_origin":left.get("ocr_origin","")})
     return merged
 
 def make_targets(data, box):
@@ -306,7 +329,10 @@ def make_targets(data, box):
                 if entry["focused"] and entry["editable"]:
                     entry["value"]=str(obj.get("value",""))[:300]
                     entry["value_known"]=bool(obj.get("value_known",False))
-            if source=="ocr" and type(obj.get("line_id")) is int:entry["line_id"]=obj["line_id"]
+            if source=="ocr":
+                if type(obj.get("line_id")) is int:entry["line_id"]=obj["line_id"]
+                if obj.get("ocr_variant") in ("raw","contrast"):entry["ocr_variant"]=obj["ocr_variant"]
+                if obj.get("ocr_origin") in ("panel","strip","native","tile"):entry["ocr_origin"]=obj["ocr_origin"]
             if any(canonical(label)==canonical(t["text"]) and rect_close(entry["rect"],t["rect"]) and same_observed_control(entry,t) and t["source"]==source for t in all_items):
                 continue
             all_items.append(entry)
@@ -410,6 +436,106 @@ def glyph_regions(image, limit=18):
     return out
 
 
+def text_strip_regions(image,limit=24):
+    """Find real short horizontal text-like components, especially tiny borderless labels.
+
+    Geometry only: no semantic label or click target is produced here. Keep
+    reading scale substantially higher than the general icon detector.
+    """
+    small=image.convert("L");small.thumbnail((1280,900),Image.Resampling.LANCZOS)
+    w,h=small.size
+    if min(w,h)<8:return []
+    sx,sy=image.width/w,image.height/h
+    edge=ImageChops.difference(small.filter(ImageFilter.MaxFilter(3)),small.filter(ImageFilter.MinFilter(3)))
+    mask=bytearray(edge.point(lambda p:1 if p>=16 else 0).tobytes())
+    components=[]
+    for i in range(w*h):
+        if not mask[i]:continue
+        mask[i]=0;stack=[i];l=r=i%w;t=b=i//w;count=0
+        while stack:
+            j=stack.pop();x=j%w;y=j//w;count+=1;l=min(l,x);r=max(r,x);t=min(t,y);b=max(b,y)
+            for k in (j-1 if x else -1,j+1 if x<w-1 else -1,j-w if y else -1,j+w if y<h-1 else -1):
+                if k>=0 and mask[k]:mask[k]=0;stack.append(k)
+        pw=(r-l+1)*sx;ph=(b-t+1)*sy
+        # Eliminate large separators, backgrounds and isolated noise.
+        if 3<=pw<=min(370,image.width*.5) and 5<=ph<=42 and count>=5 and .12<=pw/ph<=22:
+            components.append((l,t,r+1,b+1,count))
+    # Group nearby glyphs/words along their true row, not across columns.
+    rows=[]
+    for q in sorted(components,key=lambda a:((a[1]+a[3])/2,a[0]))[:2000]:
+        l,t,r,b,n=q;cy=(t+b)/2;height=b-t
+        candidates=[row for row in rows[-10:] if abs(cy-row[0])<=max(2,height*.44) and abs(height-row[1])<=max(3,height*.65)]
+        if candidates:min(candidates,key=lambda row:abs(cy-row[0]))[2].append(q)
+        else:rows.append([cy,height,[q]])
+    strips=[]
+    for _,_,items in rows:
+        clusters=[]
+        for q in sorted(items,key=lambda a:a[0]):
+            if clusters:
+                tail=clusters[-1];gap=q[0]-max(a[2] for a in tail)
+                maxh=max(q[3]-q[1],max(a[3]-a[1] for a in tail))
+                if -maxh<=gap<=max(4,maxh*1.5):tail.append(q);continue
+            clusters.append([q])
+        for group in clusters:
+            l=min(a[0] for a in group);t=min(a[1] for a in group);r=max(a[2] for a in group);b=max(a[3] for a in group)
+            pw=(r-l)*sx;ph=(b-t)*sy
+            if not (10<=pw<=min(700,image.width*.75) and 5<=ph<=48 and pw/ph>=1.15):continue
+            pad=max(5,round(ph*.38))
+            rect=(max(0,round(l*sx)-pad),max(0,round(t*sy)-pad),min(image.width,round(r*sx)+pad),min(image.height,round(b*sy)+pad))
+            # Tiny readable strings benefit most from targeted magnification.
+            score=math.sqrt(max(1,pw))*min(1.8,pw/max(1,ph*2))*(1.5 if ph<18 else 1)
+            strips.append((score,rect))
+    # Spatially diverse picks instead of all labels in one dense table.
+    cells={}
+    for score,r in sorted(strips,reverse=True):
+        cx=(r[0]+r[2])/2;cy=(r[1]+r[3])/2
+        key=(min(3,int(4*cx/image.width)),min(3,int(4*cy/image.height)))
+        cells.setdefault(key,[]).append((score,r))
+    picked=[]
+    for depth in range(max((len(v) for v in cells.values()),default=0)):
+        for _,r in sorted((v[depth] for v in cells.values() if depth<len(v)),reverse=True):
+            if not any(overlapping_rect(r,old,.82) and rect_close(r,old) for old in picked):picked.append(r)
+            if len(picked)>=limit:return picked
+    return picked
+
+
+def _covered_fraction(r,other):
+    l,t,b,d=r[0],r[1],r[2],r[3]
+    inter=max(0,min(b,other[2])-max(l,other[0]))*max(0,min(d,other[3])-max(t,other[1]))
+    return inter/max(1,(b-l)*(d-t))
+
+
+def adaptive_crops(crop,box,seed,limit=8):
+    """Choose real uncovered native/text/panel regions plus broad tile coverage."""
+    limit=max(1,min(8,int(limit)));w,h=crop.size
+    local=lambda r:(r[0]-box[0],r[1]-box[1],r[2]-box[0],r[3]-box[1])
+    known=[local(t["rect"]) for t in seed if t.get("text") and t.get("source") in ("ocr","uia") and t.get("rect")]
+    native=[]
+    for t in seed:
+        if t.get("source")!="uia" or t.get("text") or not t.get("runtime_id") or t.get("clipped") or t.get("role") not in INTERACTIVE:continue
+        r=local(t["rect"]);pw=r[2]-r[0];ph=r[3]-r[1]
+        if 10<=pw<=min(400,w*.5) and 8<=ph<=min(120,h*.4):
+            native.append((max(0,r[0]-5),max(0,r[1]-5),min(w,r[2]+5),min(h,r[3]+5)))
+    strips=text_strip_regions(crop)
+    panels=candidate_regions(crop,limit=10)
+    def unseen(r):return not any(_covered_fraction(r,k)>.48 for k in known)
+    groups=[[(r,"native") for r in native if unseen(r)],[(r,"strip") for r in strips if unseen(r)],[(r,"panel") for r in panels if unseen(r)]]
+    tiles=ocr_tiles(crop.size)
+    reserved=min(len(tiles),4,limit//2)
+    out=[]
+    for i in range(max((len(x) for x in groups),default=0)):
+        for group in groups:
+            if i>=len(group):continue
+            r,mode=group[i]
+            if not any(overlapping_rect(r,old,.8) and rect_close(r,old) for old,_ in out):out.append((r,mode))
+            if len(out)>=limit-reserved:break
+        if len(out)>=limit-reserved:break
+    if tiles:
+        # Broad tiles remain a fallback even when text-like crops miss something.
+        out.extend((r,"tile") for r in tiles[:limit-len(out)])
+    return out[:limit]
+
+
 def ocr_tiles(size):
     """Overlapping viewport tiles expose tiny borderless/dense text without guessing a target."""
     w,h=size
@@ -455,34 +581,156 @@ def region_ocr(crop):
     with ThreadPoolExecutor(max_workers=3) as pool:
         return [item for batch in pool.map(read_region,enumerate(regions)) for item in batch]
 
+def adaptive_region_ocr(crop,box,seed):
+    """Two bounded batches, shared OCR engine, map every crop back to original pixels."""
+    specs=adaptive_crops(crop,box,seed)
+    prepared=[]
+    for ordinal,(bounds,mode) in enumerate(specs):
+        x0,y0,x1,y1=bounds;patch=crop.crop(bounds)
+        if mode=="tile":scale=max(1,min(2,2000/patch.width,1500/patch.height))
+        elif mode=="strip":scale=max(1,min(4,95/patch.height,1800/patch.width))
+        else:scale=max(1,min(3,180/patch.height,2000/patch.width))
+        variant="raw"
+        # A low-contrast, text-like crop can use local-only contrast rescue.
+        # Contrast-only evidence is marked manual for any pixel click.
+        if mode=="strip":
+            lo,hi=patch.convert("L").getextrema()
+            if 10<=hi-lo<70:
+                patch=ImageOps.autocontrast(patch,cutoff=1);variant="contrast"
+        if scale>1:patch=patch.resize((round(patch.width*scale),round(patch.height*scale)),Image.Resampling.LANCZOS)
+        prepared.append((ordinal,bounds,mode,variant,patch))
+    def run_batch(batch):
+        try:results=probe_batch([x[-1] for x in batch])
+        except Exception as exc:return [],["局部OCR批次未完成："+str(exc)[:100]]
+        output=[];errors=[]
+        for spec,data in zip(batch,results):
+            ordinal,bounds,mode,variant,patch=spec;x0,y0,x1,y1=bounds
+            if data.get("error"):errors.append("局部OCR裁剪失败："+str(data["error"])[:100]);continue
+            sx=patch.width/(x1-x0);sy=patch.height/(y1-y0)
+            rows=[]
+            for item in data.get("ocr",[]):
+                r=item.get("rect")
+                if not isinstance(r,list) or len(r)!=4:continue
+                r2=[round(r[0]/sx)+x0,round(r[1]/sy)+y0,round(r[2]/sx)+x0,round(r[3]/sy)+y0]
+                if not valid_rect(r2,bounds):continue
+                # Cut fragments at any internal seam cannot authorize a hit.
+                if ((x0>0 and r2[0]<=x0+2) or (y0>0 and r2[1]<=y0+2) or (x1<crop.width and r2[2]>=x1-2) or (y1<crop.height and r2[3]>=y1-2)):continue
+                item=dict(item,rect=r2,ocr_variant=variant,ocr_origin=mode)
+                if item.get("role")=="line":item["role"]="region"
+                if type(item.get("line_id")) is int:item["line_id"]=(ordinal+1)*10000+item["line_id"]
+                rows.append(item)
+            output.append(rows)
+        return output,errors
+    batches=[prepared[i:i+4] for i in range(0,len(prepared),4)]
+    if not batches:return [],[]
+    with ThreadPoolExecutor(max_workers=2) as pool:results=list(pool.map(run_batch,batches))
+    return [rows for output,_ in results for rows in output],[e for _,errors in results for e in errors]
+
+
 def inspect_frame(hwnd, image, box, only_uia=False, deep=False):
     st=time.perf_counter()
     try:
         crop=None if only_uia else image.crop(box)
         data=probe(hwnd,crop)
+        targets=make_targets(data,box);errors=list(data.get("errors") or [])
         if deep and crop is not None:
-            data["ocr"]=region_ocr(crop)+list(data.get("ocr") or [])
-        return make_targets(data,box), list(data.get("errors") or []), time.perf_counter()-st
+            targets,extra_errors,_=augment_regions(image,box,targets);errors+=extra_errors
+        return targets,errors,time.perf_counter()-st
     except Exception as e:
         return [],["本地识屏不可用："+str(e)],time.perf_counter()-st
 
-def merge_targets(seed,extra):
-    """Merge new observations with stable local IDs; deduplicate same-source geometry."""
-    merged=[dict(t) for t in seed]
-    for item in extra:
-        duplicate=next((i for i,t in enumerate(merged) if t["source"]==item["source"] and canonical(t["text"])==canonical(item["text"]) and rect_close(t["rect"],item["rect"]) and same_observed_control(t,item)),None)
-        if duplicate is None:merged.append(dict(item))
-        elif item["source"]=="ocr" and item["role"]=="region" and merged[duplicate]["role"]=="line":
-            # A localized region is better click evidence than a whole OCR line.
-            merged[duplicate]=dict(item)
-        if len(merged)>=MAX_TARGETS:break
-    return [dict(t,id=("U" if t["source"]=="uia" else "O")+str(i+1)) for i,t in enumerate(merged)]
+def merge_targets(seed,extra,goal=""):
+    """Preserve native evidence/IDs and reserve capacity for real later OCR."""
+    merged=[];groups={};fresh=set()
+    def quality(t):
+        return (t.get("ocr_variant")!="contrast",t.get("role")=="region",t.get("role") in ("phrase","line"))
+    for is_new,items in ((False,seed),(True,extra)):
+        for item in items:
+            t=dict(item);key=(t.get("source"),canonical(t.get("text","")))
+            matches=groups.setdefault(key,[])
+            duplicate=next((i for i in matches if rect_close(merged[i]["rect"],t["rect"]) and same_observed_control(merged[i],t)),None)
+            if duplicate is None:
+                matches.append(len(merged))
+                if is_new:fresh.add(len(merged))
+                merged.append(t)
+            elif t.get("source")=="ocr" and quality(t)>quality(merged[duplicate]):
+                old_id=merged[duplicate].get("id");merged[duplicate]=t
+                if old_id:merged[duplicate]["id"]=old_id
+    # Conflicting comparable OCR boxes require manual preview, never choose a
+    # guessed alternative merely because it resembles the requested label.
+    ocr_indices=[i for i,t in enumerate(merged) if t.get("source")=="ocr"]
+    buckets={}
+    for i in ocr_indices:
+        t=merged[i];l,y,r,b=t["rect"];cell=((l+r)//64,(y+b)//64)
+        for dx in (-1,0,1):
+            for dy in (-1,0,1):
+                for j in buckets.get((cell[0]+dx,cell[1]+dy),[]):
+                    u=merged[j];a=canonical(t["text"]);z=canonical(u["text"])
+                    if not a or not z or a in z or z in a:continue
+                    p=t["rect"];q=u["rect"];area=lambda x:(x[2]-x[0])*(x[3]-x[1])
+                    if rect_close(p,q) and overlapping_rect(p,q,.82) and min(area(p),area(q))/max(1,area(p),area(q))>=.65:
+                        t["ocr_conflicted"]=True;u["ocr_conflicted"]=True
+        buckets.setdefault(cell,[]).append(i)
+    native=[i for i,t in enumerate(merged) if t.get("source")=="uia"]
+    goal_key=canonical(goal)
+    explicit=re.fullmatch(r"(?:请\s*)?(?:点击|单击|选择|查找|寻找|找到|定位|查看)\s*(?:按钮\s*)?(.+?)(?:\s*按钮)?[。！!]?",str(goal).strip())
+    goal_terms=_target_terms(explicit[1]) if explicit else set()
+    def relevance(t):
+        label=canonical(t.get("text",""))
+        if label and label in goal_terms:return 2
+        return int(bool(goal_key and len(label)>1 and any(term in goal_key for term in _target_terms(label) if term)))
+    relevant_ids=sorted((i for i in ocr_indices if relevance(merged[i])),key=lambda i:relevance(merged[i]),reverse=True)
+    # At capacity, later OCR must not be silently discarded. Keep named goal
+    # matches and distinct duplicate hits before filling old/new evidence.
+    selected=list(dict.fromkeys(native+relevant_ids))[:MAX_TARGETS]
+    selected_set=set(selected)
+    rest=[i for i in ocr_indices if i not in selected_set]
+    if len(selected)+len(rest)<=MAX_TARGETS:selected+=rest
+    else:
+        left=MAX_TARGETS-len(selected)
+        late=[i for i in rest if i in fresh];old=[i for i in rest if i not in fresh]
+        reserve=min(len(late),max(1,left//3)) if left else 0
+        selected+=old[:left-reserve]+late[:reserve]
+        selected_set=set(selected)
+        selected+= [i for i in rest if i not in selected_set][:MAX_TARGETS-len(selected)]
+    chosen=set(selected)
+    # If a duplicate label was truncated for capacity, retained evidence must
+    # still advertise ambiguity instead of manufacturing uniqueness.
+    all_labels={}
+    for j,t in enumerate(merged):all_labels.setdefault(canonical(t.get("text","")),[]).append(j)
+    for i in selected:
+        t=merged[i];label=canonical(t.get("text",""))
+        if label and any(j not in chosen and not same_observed_control(t,merged[j]) for j in all_labels[label]):
+            t["ambiguous"]=True
+    # Reserve retained original IDs before fresh regions with colliding local
+    # O1/O2 identifiers are assigned. No earlier control silently changes ID.
+    reserved={};occupied=set();counter=1
+    for i in selected:
+        if i in fresh:continue
+        identifier=merged[i].get("id")
+        prefix="U" if merged[i].get("source")=="uia" else "O"
+        if isinstance(identifier,str) and identifier.startswith(prefix) and identifier not in occupied:
+            reserved[i]=identifier;occupied.add(identifier)
+    out=[]
+    for i in selected:
+        t=dict(merged[i]);prefix="U" if t.get("source")=="uia" else "O"
+        if i in reserved:identifier=reserved[i]
+        else:
+            while prefix+str(counter) in occupied:counter+=1
+            identifier=prefix+str(counter);counter+=1
+            occupied.add(identifier)
+        t["id"]=identifier;out.append(t)
+    return out
 
-def augment_regions(image,box,seed):
+
+def augment_regions(image,box,seed,goal=""):
     start=time.perf_counter()
     try:
-        extra=make_targets({"ocr":region_ocr(image.crop(box))},box)
-        return merge_targets(seed,extra),[],time.perf_counter()-start
+        batches,errors=adaptive_region_ocr(image.crop(box),box,seed)
+        # Each crop has its own line IDs, and no single dense crop can consume
+        # the entire global target budget before later crops are considered.
+        extra=[t for rows in batches for t in make_targets({"ocr":rows},box)]
+        return merge_targets(seed,extra,goal),errors,time.perf_counter()-start
     except Exception as exc:return seed,["局部 OCR 未完成："+str(exc)[:120]],time.perf_counter()-start
 
 def inspect_for_action(hwnd,image,box,goal,history=(),step=None,cancelled=lambda:False):
@@ -495,14 +743,14 @@ def inspect_for_action(hwnd,image,box,goal,history=(),step=None,cancelled=lambda
     if result is not None or cancelled():return targets,errors,timings,result,source
     ocr,errs,seconds=inspect_frame(0,image,box,deep=False)
     timings["全窗OCR"]=seconds
-    targets=merge_targets(targets,ocr);errors+=errs
+    targets=merge_targets(targets,ocr,goal);errors+=errs
     result=exact_plan(goal,targets,history)
     source="Windows UIA/OCR"
     if result is not None or cancelled():return targets,errors,timings,result,source
     # Small named controls may need crop enlargement. More complex workflows
     # can plan from the observed tree first and request regions only if needed.
     if single_control_goal(goal) or not targets:
-        targets,errs,seconds=augment_regions(image,box,targets)
+        targets,errs,seconds=augment_regions(image,box,targets,goal)
         timings["局部OCR"]=seconds;errors+=errs
         result=exact_plan(goal,targets,history)
     return targets,errors,timings,result,source
@@ -523,7 +771,7 @@ def exact_click(goal, targets, history=()):
     # Prefer UIA only when it refers to the same physical observation.
     # An independent second OCR match is ambiguous, not a reason to ignore it.
     chosen=unique_observed_control(matches)
-    if not chosen or chosen["source"]=="ocr" and chosen["role"]=="line":return None
+    if not chosen or chosen.get("ambiguous") or chosen["source"]=="ocr" and (chosen["role"]=="line" or chosen.get("ocr_conflicted") or chosen.get("ocr_variant")=="contrast"):return None
     return {"action":"click","target":chosen["id"],"reason":"本地识屏精确匹配："+chosen["text"]}
 
 
@@ -599,13 +847,14 @@ def target_payload(goal,targets):
         if t["focused"]:item["focused"]=True
         if t.get("value"):item["value"]=t["value"][:100]
         if t.get("automation_id"):item["automation_id"]=t["automation_id"][:40]
+        if not trustworthy_observation(t):item["observation_uncertain"]=True
         if t.get("scroll_vertical"):item.update(scroll_vertical=True,scroll_v_percent=t["scroll_v_percent"])
         result.append(item)
     return result
 
 def chat_evidence(targets, limit=45):
     major={"region","line","Button","MenuItem","Edit","TabItem","Text","Document","Hyperlink","ComboBox","CheckBox"}
-    ordered=sorted(targets,key=lambda x:(x.get("role") in major, len(x.get("text",""))),reverse=True)
+    ordered=sorted((x for x in targets if trustworthy_observation(x)),key=lambda x:(x.get("role") in major, len(x.get("text",""))),reverse=True)
     labels=[];seen=set()
     for item in ordered:
         value=item.get("text","").strip()
@@ -641,7 +890,7 @@ def evidence_answer(question, targets):
         if any(x in q for x in ("哪个按钮","哪一个按钮","点哪里","点击哪里","哪个控件")):
             options={}
             for t in targets:
-                if t.get("role") not in ("Button","MenuItem","Hyperlink","TabItem","region"):continue
+                if not trustworthy_observation(t) or t.get("role") not in ("Button","MenuItem","Hyperlink","TabItem","region"):continue
                 text=t.get("text","");norm=canonical(text)
                 if len(norm)>1 and norm in q:
                     options.setdefault(norm,[]).append(t)
@@ -650,7 +899,8 @@ def evidence_answer(question, targets):
                 locations=[]
                 for item in items:
                     if not any(rect_close(item["rect"],x) for x in locations):locations.append(item["rect"])
-                if len(locations)==1:
+                all_matches=[t for t in targets if canonical(t.get("text",""))==label and (t.get("source")=="ocr" or t.get("role") in INTERACTIVE)]
+                if len(locations)==1 and unique_observed_control(all_matches):
                     answers.append("可选择屏幕上的“"+label+"”按钮。");continue
         # Unknown clause: use the model rather than invent a deterministic answer.
         return None
@@ -692,6 +942,8 @@ def resolve_action(result, targets, box, vision=False):
             if kind=="scroll" and found.get("scroll_vertical") and not native_scroll:
                 raise ValueError("原生滚动方向无确认进展或已到边界")
             if kind=="scroll" and not native_scroll:action["manual_only"]=True
+            if found.get("ambiguous") or found.get("source")=="ocr" and (found.get("ocr_conflicted") or found.get("ocr_variant")=="contrast"):
+                action["manual_only"]=True
             if kind in ("click","double_click","right_click","drag") and found.get("text"):
                 same_label=[t for t in targets if canonical(t.get("text","")) in _target_terms(found["text"]) and (t["source"]=="ocr" or t["role"] in INTERACTIVE)]
                 if len(control_groups(same_label))!=1:action["manual_only"]=True

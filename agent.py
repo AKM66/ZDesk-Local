@@ -311,7 +311,34 @@ def ask_visual_choice(goal,evidence,trace,failed,cancelled=lambda:False,image=No
     if cancelled():return {}
     model=model_local.choose_model(image)
     verifier=proof is not None
-    prompt=visual_agent.verify_prompt(goal,evidence,proof) if verifier else visual_agent.prompt(goal,evidence,trace,failed,vision=image is not None)
+    # Keep the exact user goal and proof; trim only lower-ranked screen rows.
+    # A 4K local model cannot safely accept an arbitrarily dense UIA listing.
+    evidence=list(evidence)
+    # Failed target labels are not merely advisory text. Remove their IDs
+    # from the actual model choice schema, so a small model cannot select
+    # them again simply because the user mentioned the original control.
+    if not verifier:
+        excluded={visual_agent.canonical(x) for x in failed if x}
+        evidence=[row for row in evidence if not row.get("label") or visual_agent.canonical(row["label"]) not in excluded]
+        if image is None:
+            # Conflicted/enhanced-only rows are not selectable for automatic
+            # text planning; a marked vision preview may still show them.
+            evidence=[row for row in evidence if not row.get("preview_only")]
+            if not evidence:return {"action":"vision","reason":"没有可靠文字候选，尝试视觉预览"}
+    def make_prompt(rows):
+        return visual_agent.verify_prompt(goal,rows,proof) if verifier else visual_agent.prompt(goal,rows,trace,failed,vision=image is not None)
+    budget=model_local.CONTEXT_SIZE-(96 if verifier else 160)-180-(900 if image is not None else 0)
+    prompt=make_prompt(evidence)
+    while model_local.estimated_tokens(prompt)>budget and len(evidence)>1:
+        # Keep at least the visual markers selectable when a marked image is
+        # included; otherwise the image would have no matching schema IDs.
+        removable=[i for i in range(len(evidence)-1,-1,-1) if not verifier or evidence[i].get("id")!=proof]
+        index=next((i for i in removable if image is None or evidence[i].get("source")!="region"),None)
+        if index is None:index=next(iter(removable),None)
+        if index is None:break
+        evidence.pop(index);prompt=make_prompt(evidence)
+    if model_local.estimated_tokens(prompt)>budget or verifier and not any(x.get("id")==proof for x in evidence):
+        return {"verified":False,"proof":""} if verifier else {"action":"error","reason":"目标与真实识屏证据超出本地模型上下文限制"}
     message={"role":"user","content":prompt}
     if image is not None:message["images"]=[image]
     payload={**model_local.options_for(model,{"temperature":0,"num_ctx":model_local.CONTEXT_SIZE,"num_predict":96 if verifier else 160}),
@@ -2391,9 +2418,50 @@ class App:
         timings["总计"]=time.perf_counter()-t+cap
         try:self.root.after(0,self.show,generation,result,targets,errors,timings)
         except Exception:pass
+    def explicit_visual_alternative(self,session,targets,box,state):
+        """A unique explicitly named low-risk alternative, not a guessed step."""
+        if visual_agent.risky(session.goal):return None
+        candidates={}
+        for t in targets:
+            label=t.get("text","")
+            if not visual_agent.nav_label(label) or not screen.trustworthy_observation(t) or not screen.goal_supports_target(session.goal,label):continue
+            # Merely mentioning a word (e.g. a "Practice workflow" heading)
+            # is not a request to click it. Require an action verb immediately
+            # before the named alternative; keep cross-language aliases in the
+            # normal model path rather than guessing an explicit user command.
+            raw_label=str(label).strip()
+            named=(bool(re.search(r"\b(?:click|open|choose|select|enter|view|switch to|go to|use)\s+(?:the\s+)?[\x22\x27]?"+re.escape(raw_label)+r"\b",session.goal,re.I))
+                   if re.fullmatch(r"[A-Za-z][A-Za-z ]*",raw_label) else
+                   any(re.search(r"(?:点击|单击|打开|进入|选择|切换到|查看|使用)"+re.escape(term),screen.canonical(session.goal)) for term in screen._target_terms(raw_label)))
+            if not named:continue
+            hit=visual_agent.unique_label(targets,label)
+            if not hit:continue
+            try:
+                action=visual_agent.action_policy({"action":"click","target":hit["id"],"reason":"用户明确提及的其他安全入口"},targets,box,session.goal)
+            except ValueError:continue
+            if not action.get("manual_only") and session.can_attempt(action,state):
+                candidates[action["target"]]=action
+        return next(iter(candidates.values())) if len(candidates)==1 else None
+    def visual_reobserve(self,generation,session,reason):
+        if generation!=self.generation or getattr(self,"visual_session",None) is not session:return
+        if not self.recovery_gate(generation):return
+        self.update_task_progress("replanning","重新识屏并尝试不同方法（没有重发旧操作）")
+        self.log("自主恢复："+str(reason)[:160]+"；重新观察目标窗口。")
+        self.root.after(350,self.take_if_current,generation)
     def visual_worker(self,generation,session,hwnd,frame,box,history,cap):
         start=time.perf_counter();timings={"截图":cap};targets=[];errors=[]
         cancelled=lambda:generation!=self.generation
+        raw_candidate=None
+        state=None
+        def retry(reason,candidate=None):
+            # No recovery of an uncertain provider dispatch, atomic input or
+            # semantic mutation. Fresh captures only, never replay old coords.
+            if cancelled() or getattr(session,"dispatch_uncertain",False):return False
+            if status_agent.requested(session.goal) or visual_agent.input_kind(session.goal) or visual_agent.state_intent(session.goal):return False
+            session.reject_plan(reason,candidate,targets,state)
+            if not session.recover(reason,state):return False
+            self.root.after(0,self.visual_reobserve,generation,session,reason)
+            return True
         try:
             session.check_budget(for_dispatch=False)
             self.root.after(0,self.progress,generation,"自主任务 · 第 %d 步：重新观察目标窗口"%(session.dispatched+1))
@@ -2401,6 +2469,10 @@ class App:
             targets,errors,sec=screen.inspect_frame(hwnd,frame,box)
             timings["UIA/OCR"]=sec
             if cancelled():return
+            # A recovery pass has a fresh image; deepen local OCR even before
+            # the first model request. Keep base observation separate so
+            # enhanced OCR cannot masquerade as navigation progress.
+            recovering=bool(getattr(session,"recovery_pending",False))
             state=session.state(targets,history[-1].get("observed","") if history else "",settle=True)
             rec=getattr(self,"target_recovery",None)
             if rec:
@@ -2410,6 +2482,35 @@ class App:
             if session.observation_pending:
                 if not cancelled():self.root.after(500,self.take_if_current,generation)
                 return
+            # No-progress is itself a recovery reason, not permission to keep
+            # guessing. Each finalized failed step is processed once; the
+            # recovery budget is shared with rejected plans and stale screens.
+            count=len(session.trace)
+            if count>getattr(session,"recovery_processed_steps",0):
+                session.recovery_processed_steps=count
+                failed_step=session.trace[-1].get("outcome") in ("no_observed_progress","no_evidence")
+                specialised=(status_agent.requested(session.goal) or visual_agent.input_kind(session.goal)
+                             or visual_agent.state_intent(session.goal) or visual_agent.seek_intent(session.goal))
+                if failed_step and not specialised:
+                    if retry("上一步没有可核实进展，尝试其他安全路径"):return
+                    raise RuntimeError("上一步未产生可核实进展，恢复预算耗尽；未证实完成")
+            alternative=None
+            if recovering and not (status_agent.requested(session.goal) or visual_agent.input_kind(session.goal) or visual_agent.state_intent(session.goal) or visual_agent.seek_intent(session.goal)):
+                alternative=self.explicit_visual_alternative(session,targets,box,state)
+            if recovering and alternative is None:
+                self.root.after(0,self.progress,generation,"恢复任务 · 深入识别当前真实界面")
+                targets,errs,sec=screen.augment_regions(frame,box,targets,goal=session.goal)
+                errors+=errs;timings["局部OCR"]=sec
+                if cancelled():return
+                # Only a blank initial recovery probe may use the enhanced
+                # observation to release its recovery fence. This is not a
+                # post-dispatch comparison, and never treats OCR enrichment as
+                # evidence that an earlier input succeeded.
+                if session.recovery_pending and session.pending is None:
+                    state=session.state(targets,"增强本地OCR",settle=False)
+                    if rec:rec.record_observation(hwnd,state)
+                    if session.recovery_pending:
+                        raise RuntimeError("恢复时仍没有可靠的新识屏证据")
             evidence=visual_agent.visible(targets,session.goal)
             semantic=visual_agent.state_intent(session.goal)
             if semantic:
@@ -2456,12 +2557,12 @@ class App:
                 timings["总计"]=time.perf_counter()-start+cap
                 if not cancelled():self.root.after(0,self.show,generation,result,targets,errors,timings)
                 return
-            result=None if read_only else (visual_agent.explicit_input(session.goal,targets) if atomic_kind else visual_agent.lookup(session.hints,state,targets,session.failed))
-            source="确定性明确输入 + 当前识屏" if atomic_kind else "已验证技能 + 当前识屏"
+            result=None if read_only else (visual_agent.explicit_input(session.goal,targets) if atomic_kind else alternative or visual_agent.lookup(session.hints,state,targets,session.failed))
+            source="确定性明确输入 + 当前识屏" if atomic_kind else "明确替代入口 + 当前真实识屏" if alternative else "已验证技能 + 当前识屏"
             if read_only:
                 rows=status_agent.status_rows(targets,session.goal)
                 if not rows:
-                    targets,errs,sec=screen.augment_regions(frame,box,targets)
+                    targets,errs,sec=screen.augment_regions(frame,box,targets,goal=session.goal)
                     errors+=errs;timings["局部OCR"]=sec
                     evidence=visual_agent.visible(targets,session.goal)
                     rows=status_agent.status_rows(targets,session.goal)
@@ -2475,7 +2576,7 @@ class App:
                     errors+=errs;timings["独立状态回读"]=sec
                     checked=status_agent.status_rows(fresh_targets,session.goal)
                     if not status_agent.same_rows(rows,checked) and "局部OCR" in timings:
-                        fresh_targets,errs,sec=screen.augment_regions(fresh,newbox,fresh_targets)
+                        fresh_targets,errs,sec=screen.augment_regions(fresh,newbox,fresh_targets,goal=session.goal)
                         errors+=errs;timings["独立局部OCR"]=sec
                         checked=status_agent.status_rows(fresh_targets,session.goal)
                     if cancelled():return
@@ -2511,7 +2612,7 @@ class App:
                     if not cancelled():self.root.after(0,self.show,generation,result,targets,errors,timings)
                     return
                 if not visual_agent.literal_matches(intent,targets) and "局部OCR" not in timings:
-                    targets,errs,sec=screen.augment_regions(frame,box,targets)
+                    targets,errs,sec=screen.augment_regions(frame,box,targets,goal=session.goal)
                     errors+=errs;timings["局部OCR"]=sec
                     evidence=visual_agent.visible(targets,session.goal)
                 if cancelled():return
@@ -2523,7 +2624,7 @@ class App:
                     errors+=errs;timings["独立目标回读"]=sec
                     checked=visual_agent.fresh_located(session.goal,targets,fresh_targets)
                     if not checked and "局部OCR" in timings:
-                        fresh_targets,errs,sec=screen.augment_regions(fresh,newbox,fresh_targets)
+                        fresh_targets,errs,sec=screen.augment_regions(fresh,newbox,fresh_targets,goal=session.goal)
                         errors+=errs;timings["独立局部OCR"]=sec
                         checked=visual_agent.fresh_located(session.goal,targets,fresh_targets)
                     if cancelled():return
@@ -2541,22 +2642,42 @@ class App:
                 failed=session.failure_labels(state)
                 source="本地目标规划 + UIA/OCR"
                 t=time.perf_counter()
-                result=ask_visual_choice(session.goal,evidence,session.trace,failed,cancelled)
+                try:result=ask_visual_choice(session.goal,evidence,session.trace,failed,cancelled)
+                except (OSError,ValueError) as exc:
+                    result={"action":"error","reason":"本地规划暂不可用："+str(exc)[:110]}
                 timings["文字规划"]=time.perf_counter()-t
                 if cancelled():return
                 if result.get("action") in ("vision","error"):
-                    # Crop OCR only when previous evidence insufficient.
+                    # Prefer additional grounded text first, rather than
+                    # immediately asking the vision model to guess tiny icons.
+                    before={(x.get("label"),x.get("role"),x.get("source"),tuple(x.get("center",()))) for x in evidence}
                     if "局部OCR" not in timings:
-                        targets,errs,sec=screen.augment_regions(frame,box,targets)
+                        targets,errs,sec=screen.augment_regions(frame,box,targets,goal=session.goal)
                         errors+=errs;timings["局部OCR"]=sec
-                    enc,regions=visual_agent.mark_regions(frame,box,targets)
-                    evidence=visual_agent.visible(targets,session.goal)+[{"id":x["id"],"label":"Unlabelled visual region "+x["id"],"role":"visual_candidate","source":"region"} for x in regions]
-                    targets+=regions
-                    t=time.perf_counter()
-                    result=ask_visual_choice(session.goal,evidence,session.trace,failed,cancelled,image=enc)
-                    timings["视觉规划"]=time.perf_counter()-t
-                    source="本地视觉模型 + 当前识屏"
+                    enriched=visual_agent.visible(targets,session.goal)
+                    after={(x.get("label"),x.get("role"),x.get("source"),tuple(x.get("center",()))) for x in enriched}
+                    if cancelled():return
+                    evidence=enriched
+                    if after-before and not atomic_kind and not read_only:
+                        t=time.perf_counter()
+                        try:result=ask_visual_choice(session.goal,evidence,session.trace,failed,cancelled)
+                        except (OSError,ValueError) as exc:
+                            result={"action":"error","reason":"增强文字规划暂不可用："+str(exc)[:110]}
+                        timings["增强文字规划"]=time.perf_counter()-t
+                        source="本地目标规划 + 增强UIA/OCR"
+                    if cancelled():return
+                    if result.get("action") in ("vision","error"):
+                        enc,regions=visual_agent.mark_regions(frame,box,targets)
+                        evidence=visual_agent.visible(targets,session.goal)+[{"id":x["id"],"label":"Unlabelled visual region "+x["id"],"role":"visual_candidate","source":"region"} for x in regions]
+                        targets+=regions
+                        t=time.perf_counter()
+                        try:result=ask_visual_choice(session.goal,evidence,session.trace,failed,cancelled,image=enc)
+                        except (OSError,ValueError) as exc:
+                            result={"action":"error","reason":"本地视觉规划暂不可用："+str(exc)[:110]}
+                        timings["视觉规划"]=time.perf_counter()-t
+                        source="本地视觉模型 + 当前识屏"
             if cancelled():return
+            raw_candidate=result
             kind=result.get("action")
             if atomic_kind and kind!=atomic_kind:
                 result={"action":"error","reason":"未能可靠定位明确指定的鼠标键盘操作；请指定真实控件名称或明确键名/按住毫秒数。","_source":"明确输入动作核验"}
@@ -2588,6 +2709,10 @@ class App:
                     fresh_targets,errs,sec=screen.inspect_frame(hwnd,fresh,newbox)
                     errors+=errs;timings["独立新画面"]=sec
                     current_proof=visual_agent.fresh_completion_proof(proof,targets,fresh_targets)
+                    if not current_proof and "局部OCR" in timings and not cancelled():
+                        fresh_targets,errs,sec=screen.augment_regions(fresh,newbox,fresh_targets,goal=session.goal)
+                        errors+=errs;timings["独立局部OCR"]=sec
+                        current_proof=visual_agent.fresh_completion_proof(proof,targets,fresh_targets)
                     if current_proof and not cancelled() and USER.GetForegroundWindow()==hwnd:
                         refreshed=visual_agent.visible(fresh_targets,session.goal)
                         if not any(x["id"]==current_proof["id"] for x in refreshed):refreshed.append(current_proof)
@@ -2598,25 +2723,31 @@ class App:
                 if cancelled():return
                 if verified:
                     result={"action":"done","reason":"当前画面回读证据："+proof["label"],"_verified":True}
-                else:result={"action":"error","reason":"模型认为已完成，但当前界面没有通过独立核验的明确完成证据。"}
-            elif kind in ("error","vision"):
-                result={"action":"error","reason":"无法可靠找到下一步："+str(result.get("reason",""))[:140]}
+                else:
+                    reason="模型认为已完成，但没有通过独立核验的明确完成证据"
+                    if retry(reason,raw_candidate):return
+                    result={"action":"error","reason":reason+"。"}
+            elif kind in ("error","vision") or not kind:
+                reason="无法可靠找到下一步："+str(result.get("reason",""))[:140]
+                if retry(reason,raw_candidate):return
+                result={"action":"error","reason":reason}
             else:
                 learned=bool(result.get("_learned"))
-                result=visual_agent.action_policy(result,targets,box,session.goal,vision=source.startswith("本地视觉模型"))
+                try:
+                    result=visual_agent.action_policy(result,targets,box,session.goal,vision=source.startswith("本地视觉模型"))
+                except ValueError as exc:
+                    if retry(str(exc),raw_candidate):return
+                    raise
                 if learned:result["_learned"]=True
-                if not session.can_attempt(result,state):
-                    # One bounded replan excludes the failed label. Never repeat
-                    # a previously dispatched action on the same observed state.
-                    if not cancelled() and not atomic_kind and not intent and session.dispatched<visual_agent.MAX_STEPS:
-                        self.root.after(0,self.progress,generation,"同一状态的动作已尝试，重新规划一个不同目标")
-                        alt=ask_visual_choice(session.goal,visual_agent.visible(targets,session.goal),session.trace,session.failure_labels(state),cancelled)
-                        if alt.get("action") not in ("done","error","vision") and not cancelled():
-                            candidate=visual_agent.action_policy(alt,targets,box,session.goal)
-                            if session.can_attempt(candidate,state):result=candidate
-                            else:result={"action":"error","reason":"重新规划仍是已尝试的动作，安全停止。"}
-                        else:result={"action":"error","reason":"无法可靠规划不同的下一步，安全停止。"}
-                    else:result={"action":"error","reason":"相同界面上的操作已尝试或预算耗尽，拒绝重复执行。"}
+                if recovering and result.get("action")=="click" and result.get("evidence",{}).get("source")=="ocr" and not visual_agent.nav_label(result["evidence"].get("text","")):
+                    result["manual_only"]=True
+                if recovering and result.get("manual_only"):
+                    candidate=self.explicit_visual_alternative(session,targets,box,state)
+                    if candidate:result=candidate;source="明确替代入口 + 当前真实识屏"
+                if result.get("action")=="error" or not session.can_attempt(result,state):
+                    reason="此动作已尝试或当前证据不可靠，需不同的下一步"
+                    if retry(reason,result):return
+                    result={"action":"error","reason":reason+"；恢复预算耗尽，安全停止。"}
             result["_source"]=source
         except Exception as exc:result={"action":"error","reason":str(exc),"_source":"自主视觉任务"}
         timings["总计"]=time.perf_counter()-start+cap
@@ -2707,6 +2838,7 @@ class App:
                 input_controls.perform(normalized,self.size,guard,lambda x,y:point_belongs(target,x,y))
             else:perform(action,self.size,guard,lambda x,y:point_belongs(target,x,y))
     def auto_step(self,result):
+        possibly_dispatched=False
         try:
             hud_was_visible=self.ui.hud_visible
             self.ui.hide_hud()
@@ -2751,6 +2883,7 @@ class App:
                 action_id["destination"]=str(de.get("automation_id") or visual_agent.canonical(de.get("text","")) or de.get("runtime_id") or result.get("destination",""))
                 sig=hashlib.sha256(json.dumps(action_id,ensure_ascii=False,sort_keys=True).encode()).hexdigest()
                 rec.mark_attempt(sig)
+            possibly_dispatched=True
             self.perform_current(result)
             if getattr(self,"visual_session",None) is not None:
                 if result.get("manual_only"):self.visual_session.manual_used=True
@@ -2764,12 +2897,24 @@ class App:
             self.update_task_progress("verifying","输入已派发；等待新画面核验")
             self.root.after(650,self.take_if_current,self.generation)
         except (StaleObservation,screen.StaleControl) as e:
-            if self.replan_count<1 and USER.GetForegroundWindow()==self.target:
+            # StaleObservation and StaleControl explicitly mean pre-dispatch
+            # validation did not pass (native helper reports dispatched=False).
+            session=getattr(self,"visual_session",None)
+            if session is not None and USER.GetForegroundWindow()==self.target:
+                if session.recover("执行前识别过期："+str(e)):
+                    self.visual_reobserve(self.generation,session,str(e));return
+                self.finish("界面持续变化，已安全停止："+str(e),outcome="blocked");return
+            if session is None and self.replan_count<1 and USER.GetForegroundWindow()==self.target:
                 self.replan_count+=1
                 self.log("界面发生变化，重新识别目标（尚未重复执行）…")
                 self.root.after(350,self.take_if_current,self.generation)
             else:self.finish("界面持续变化，已安全停止："+str(e))
         except Exception as e:
+            session=getattr(self,"visual_session",None)
+            if possibly_dispatched and session is not None:
+                session.mark_dispatch_unknown(result)
+                self.finish("上一操作可能已派发，无法可靠确认，安全停止且不重复执行："+str(e),outcome="unverified")
+                return
             rec=getattr(self,"target_recovery",None)
             if rec:
                 r=rec.poll(own_hwnd=getattr(self,"own_hwnd",None))

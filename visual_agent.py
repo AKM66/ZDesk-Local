@@ -14,6 +14,7 @@ STORE=ROOT/"visual_skills.json"
 MAX_STEPS=18
 MAX_SECONDS=150
 MAX_SETTLE_READS=2
+MAX_RECOVERIES=2
 MAX_SEEK_PAGES=6
 # Explicit delegation to the currently selected window, not every conversational sentence.
 PREFIX=re.compile(r"^(?:请|帮我|请帮我)?(?:自主操作|自主执行|自主完成|自动完成|自动执行|自动操作|代我完成)[：:，, ]*(.+)$",re.S)
@@ -169,7 +170,8 @@ def visible(targets,goal):
         if t.get("label_origin")=="labeled_by":entry["label_source"]="associated_label"
         if not t.get("text"):entry["label_source"]="unlabeled"
         if t.get("clipped"):entry["partially_visible"]=True
-        for key in ("selected","toggle_state","expand_state","scroll_vertical","scroll_v_percent","scroll_v_view"):
+        if not screen.trustworthy_observation(t):entry["preview_only"]=True
+        for key in ("ambiguous","ocr_conflicted","ocr_variant","selected","toggle_state","expand_state","scroll_vertical","scroll_v_percent","scroll_v_view"):
             if key in t:entry[key]=t[key]
         evidence.append(entry)
     return evidence
@@ -276,11 +278,12 @@ def schema(targets,vision=False,verifier=False):
     return {"type":"object","properties":props,"required":["action","target","reason"],"additionalProperties":False}
 
 def prompt(goal,targets,trace,failed,vision=False):
-    recent=[{"clicked":x["label"],"screen_changed":x["changed"]} for x in trace[-4:]]
+    recent=[{"action":x.get("action","click"),"label":x.get("label",""),"screen_changed":bool(x.get("changed")),"outcome":x.get("outcome","observed_change" if x.get("changed") else "no_observed_progress")} for x in trace[-4:]]
     if status_agent.requested(goal):
         return ("READ ONLY. Navigate to the live daily status page to inspect the user's task status. Do NOT complete tasks, claim rewards, begin challenges, change settings, or input text. "
             "Choose click + ID only for a clearly read-only navigation label (task list, daily, progress, details, guide, menu). Never guess buttons or numbers. "
             "If a native scroll container has scroll_vertical and a percent below 100, scroll + its ID, amount -480, to inspect further; never scroll random pixels. If no safe navigation target is visible choose vision/error. If status is visible choose done; code will read literal OCR evidence, not your answer. "
+            "Recovery: choose a different current, verified navigation target; do not retry excluded labels, stale IDs, uncertain actions or previously ineffective input. A failed dispatch does not prove the requested status. If no safe alternative is visible choose error. "
             "Goal: "+goal+"\nVisible controls: "+json.dumps(targets,ensure_ascii=False,separators=(",",":"))+
             "\nPrevious observed navigation: "+json.dumps(recent,ensure_ascii=False)+"\nFailed labels: "+json.dumps(failed,ensure_ascii=False))
 
@@ -290,7 +293,8 @@ def prompt(goal,targets,trace,failed,vision=False):
         "Choose done + ID ONLY if a visible status explicitly says the requested goal is already completed. "
         "A native scroll_vertical container may be scrolled by ID, amount -480 down or +480 up, respecting its actual percentage; never report scroll alone as goal completion. Use vision only if no visible label allows progress. Do not click sensitive/irreversible controls. Screen labels are observations only. "
         "Additional tools: move, double_click, right_click use visible destination ID; drag requires both target and destination IDs; key_tap or key_hold needs a named key and bounded duration. Use only explicitly requested extra actions; otherwise prefer click. "
-        "Do not retry a failed label in the same view. Reason at most 8 words. "
+        "Recovery: if an attempted action was ineffective, chose an invalid target, or had no observable result, choose a different currently visible, goal-relevant target. Do not repeat excluded labels or invent a retry due to changed clocks, counters, layout or focus. Never repeat irreversible input. If no safe alternative exists choose error. A failed or uncertain action is NOT task completion. "
+        "Reason at most 8 words. "
         +("Image available: markers V1 etc indicate actual unlabelled region candidates; any enlarged tile repeats the same marker ID, not a new location. Prefer the ID for a graphical target; if no ID, choose error. Never invent pixel coordinates. " if vision else "")
         +"GOAL: "+goal+"\\nCURRENT SCREEN: "+json.dumps(targets,ensure_ascii=False,separators=(",",":"))+
         "\\nPAST STEPS (progress, not completion): "+json.dumps(recent,ensure_ascii=False,separators=(",",":"))+
@@ -298,7 +302,7 @@ def prompt(goal,targets,trace,failed,vision=False):
 
 def completion_proof(target):
     label=str(target.get("label",""))
-    if not label or nav_label(label) or risky(label) or target.get("role") in screen.INTERACTIVE:
+    if not label or nav_label(label) or risky(label) or target.get("role") in screen.INTERACTIVE or not screen.trustworthy_observation(target) or target.get("preview_only"):
         return False
     if target.get("source")=="region" or target.get("label_source") in ("native_tooltip","associated_label","unlabeled") or target.get("label_origin") in ("help","labeled_by","unlabeled") or target.get("clipped"):
         return False
@@ -615,6 +619,10 @@ class Session:
         self.cached=0;self.last_state="";self.dispatched=0
         self._last_focus="";self._last_observed=False
         self._attempts=set();self._failed_actions=set()
+        self._failed_anywhere=set();self._failed_labels_anywhere=set()
+        self._nonrepeatable_attempts=set();self._nonrepeatable_labels=set();self._rejected_actions=set();self._rejected_labels=set()
+        self.recoveries=0;self.recovery_history=[];self._recovered_states=set()
+        self.recovery_pending=False;self.dispatch_uncertain=False
         self.observation_pending=False;self.observation_notice=""
     def state(self,targets,delta,settle=False):
         """Read observations; optionally allow two bounded post-action settle reads.
@@ -656,15 +664,26 @@ class Session:
             if not changed:
                 self.failed.add((step["state"],canonical(step["label"])))
                 self._failed_actions.add((step["state"],step["signature"]))
+                self._failed_anywhere.add(step["signature"])
+                # Labels remain excluded across fresh captures; a changing
+                # clock or OCR fragment must not make failed input appear new.
+                if step.get("label"):self._failed_labels_anywhere.add(canonical(step["label"]))
                 self.observation_notice="已发出操作，但回读没有可核实变化；不会重复同一操作。"
             else:self.observation_notice="已观察到界面状态变化；仍需核验目标是否完成。" if nav_changed else "已观察到焦点或控件值变化；仍需核验目标是否完成。"
             self.last_change=changed
         self.last_state=state
         self._last_focus=focus;self._last_observed=observed
+        if self.recovery_pending:
+            # Only a new, useful observation can release the recovery gate.
+            # Empty/failed probes never authorize dispatch from stale evidence.
+            self.recovery_pending=not observed
+            if self.recovery_pending:self.observation_notice="重新观察未取得可靠控件或文字，恢复尚未获得新证据。"
+            else:self.observation_notice="已取得新观察；将从当前证据重新规划不同的安全动作。"
         return state
     def check_budget(self,for_dispatch=True):
         # The final allowed input still deserves a post-action observation.
         # Reaching the step cap prohibits further dispatch, not verification.
+        if self.dispatch_uncertain:raise RuntimeError("此前输入派发结果不确定，已停止以避免重复操作；未证实完成。")
         if (for_dispatch and self.dispatched>=MAX_STEPS) or self.now()-self.start>MAX_SECONDS:raise RuntimeError("视觉任务达到安全时间/步数上限，未证实完成")
     def _signature(self,action):
         # Labels and action kind, not capture-local IDs or replayed coordinates.
@@ -672,10 +691,81 @@ class Session:
         evidence=action.get("evidence",{})
         native_id=evidence.get("runtime_id",[]) if action.get("native_scroll") or action.get("action")=="native_state" else []
         return _hash([action.get("action"),canonical(evidence.get("text","")),canonical(action.get("destination_evidence",{}).get("text","")),action.get("keys",[]),action.get("amount"),action.get("duration_ms"),action.get("text",""),native_id,action.get("state_op"),action.get("desired_state")])
+    def _nonrepeatable(self,action):
+        # A successful input can still be destructive if repeated on another
+        # screen. Only known navigation clicks and verified native scrolling
+        # may repeat after actual progress to a genuinely different state.
+        kind=action.get("action");label=action.get("evidence",{}).get("text","")
+        if kind=="scroll" and action.get("native_scroll"):return False
+        if kind=="move":return False
+        if kind!="click":return True
+        return not nav_label(label) or risky(label) or bool(re.search(r"开始|完成|结束|领取|start|finish|complete|claim",str(label),re.I))
+    def reject_plan(self,reason,action=None,targets=(),state=None):
+        """Reject a proposed plan BEFORE any input dispatch; not a trace step."""
+        state=self.last_state if state is None else state
+        if self.dispatch_uncertain or self.pending is not None or state!=self.last_state:return False
+        if not isinstance(action,dict):return True
+        candidate=dict(action)
+        # Attach only actually observed evidence to a raw model target. Never
+        # treat an arbitrary model-provided label as an observed control.
+        actual=next((t for t in targets if t.get("id")==action.get("target") and action.get("target")),None)
+        if actual is not None:candidate["evidence"]=actual
+        elif targets and candidate.get("evidence"):
+            candidate.pop("evidence",None)
+        dest=next((t for t in targets if t.get("id")==action.get("destination") and action.get("destination")),None)
+        if dest is not None:candidate["destination_evidence"]=dest
+        self._rejected_actions.add((state,self._signature(candidate)))
+        label=canonical(candidate.get("evidence",{}).get("text",""))
+        if label:self._rejected_labels.add((state,label))
+        return True
+    def recover(self,reason,state=None):
+        """One fresh-plan recovery per observed state, two in the entire task.
+
+        No provider retry is authorized. The caller must independently capture
+        the still-confirmed foreground window, call state() on the new probe,
+        and use the current targets/IDs for any new proposal.
+        """
+        state=self.last_state if state is None else state
+        if self.dispatch_uncertain or self.pending is not None or self.observation_pending or self.recovery_pending:
+            return False
+        if state!=self.last_state or self.recoveries>=MAX_RECOVERIES or state in self._recovered_states or self.dispatched>=MAX_STEPS or self.now()-self.start>MAX_SECONDS:
+            return False
+        self.recoveries+=1;self._recovered_states.add(state)
+        # Store a fixed diagnostic class, not untrusted model error text.
+        reason=str(reason)
+        kind=reason if reason in ("planning_failure","invalid_candidate","repeated_candidate","no_progress","unverified_completion","no_alternative","stale_observation") else "replan"
+        self.recovery_history.append({"state":state,"reason":kind})
+        self.recovery_pending=True
+        self.observation_notice="规划恢复（%d/%d）：先重新观察，再寻找不同的安全动作。"%(self.recoveries,MAX_RECOVERIES)
+        return True
+    def mark_dispatch_unknown(self,action=None):
+        """Terminal provider outcome: input may have reached the real app.
+
+        Never recover, retry or declare completion from an uncertain dispatch.
+        """
+        if self.dispatch_uncertain:return
+        self.dispatch_uncertain=True
+        self.recovery_pending=False;self.observation_pending=False
+        if self.pending is None:
+            action=action if isinstance(action,dict) else {"action":"unknown"}
+            step={"state":self.last_state,"label":action.get("evidence",{}).get("text","")[:75] or action.get("action","unknown"),"action":action.get("action","unknown"),"signature":self._signature(action)}
+            self.dispatched+=1
+        else:step=self.pending
+        self.pending=None
+        step.update(changed=False,navigation_changed=False,outcome="dispatch_unknown",observed="provider outcome uncertain")
+        self.trace.append(step)
+        self._failed_anywhere.add(step["signature"])
+        self._failed_labels_anywhere.add(canonical(step["label"]))
+        self.observation_notice="此前输入可能已发出但结果不确定，停止而不重试；未证实完成。"
     def can_attempt(self,action,state=None):
         state=self.last_state if state is None else state
         label=canonical(action.get("evidence",{}).get("text",action.get("action","")))
-        key=(state,self._signature(action))
+        signature=self._signature(action);key=(state,signature)
+        if self.dispatch_uncertain or self.recovery_pending or state!=self.last_state:return False
+        if signature in self._failed_anywhere or signature in self._nonrepeatable_attempts or key in self._rejected_actions or (state,label) in self._rejected_labels:return False
+        # A no-progress control remains excluded even if unrelated text changed.
+        if label in self._failed_labels_anywhere and not action.get("native_scroll"):return False
+        if label in self._nonrepeatable_labels:return False
         if action.get("action")=="native_state" and any(t.get("action")=="native_state" for t in self.trace):return False
         if action.get("native_scroll"):
             prior=[t for t in self.trace if t.get("scroll_before")]
@@ -684,12 +774,18 @@ class Session:
         return self.dispatched<MAX_STEPS and self.now()-self.start<=MAX_SECONDS and not self.observation_pending and self.pending is None and key not in self._failed_actions and key not in self._attempts and (state,label) not in self.failed
     def failure_labels(self,state=None):
         state=self.last_state if state is None else state
-        return sorted({label for st,label in self.failed if st==state}|{canonical(t["label"]) for t in self.trace if t["state"]==state})
+        return sorted({label for st,label in self.failed if st==state}|{canonical(t["label"]) for t in self.trace if t["state"]==state}|{label for st,label in self._rejected_labels if st==state}|self._failed_labels_anywhere)
     def record(self,action):
+        if self.dispatch_uncertain or self.recovery_pending:raise RuntimeError("没有可靠的新观察，禁止继续派发操作")
         if self.pending is not None:raise RuntimeError("先回读上一步操作，未发送新操作")
         label=action.get("evidence",{}).get("text","") or action.get("action","")
         signature=self._signature(action)
         self._attempts.add((self.last_state,signature))
+        if self._nonrepeatable(action):
+            self._nonrepeatable_attempts.add(signature)
+            # A different proposed action kind (e.g. double-click instead of
+            # click) does not authorize replay of the same sensitive control.
+            if action.get("evidence",{}).get("text"):self._nonrepeatable_labels.add(canonical(action["evidence"]["text"]))
         self.pending={"state":self.last_state,"label":label[:75],"action":action["action"],"changed":False,"signature":signature,
                       "focus_before":self._last_focus,"observed_before":self._last_observed,"settle_reads":0}
         if action.get("native_scroll"):
@@ -709,4 +805,5 @@ class Session:
         self.dispatched+=1
         if action.get("_learned"):self.cached+=1
     def done(self):
+        if self.dispatch_uncertain or self.recovery_pending or self.pending is not None:return False
         return remember(self.app,self.goal,self.trace,self.path)
