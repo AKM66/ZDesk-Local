@@ -4,7 +4,7 @@ from ctypes import wintypes
 import queue
 import threading
 import tkinter as tk
-from tkinter import ttk, colorchooser
+from tkinter import ttk
 from PIL import Image, ImageDraw, ImageTk
 import model_local
 import task_progress
@@ -67,7 +67,7 @@ class Overlay:
         self.app,self.root=app,root
         self.mode="compact"
         self.appearance=appearance.load();self.palette=appearance.Palette(self.appearance)
-        self.settings_window=None;self.screen_size=None
+        self.settings_panel=None;self.settings_origin=None;self.settings_focus=None;self.screen_size=None
         self.voice_state="off"
         self.tip_window=None
         self.tip_timer=None
@@ -228,6 +228,7 @@ class Overlay:
         if hint is not None:b._hint=hint
     def make_header(self):
         r=tk.Frame(self.body,bg=self.color(BG));r.pack(fill="x",pady=(0,self.px(9)))
+        self.header_frame=r
         mark=tk.Canvas(r,width=self.px(29),height=self.px(29),bg=self.color(BG),highlightthickness=0)
         mark.pack(side="left",padx=(0,self.px(8)))
         n=self.px(29);self.mark=mark;self.mark_ring=mark.create_oval(1,1,n-1,n-1,fill=self.color("#264c68"),outline=self.color("#82d6ff"),width=1)
@@ -366,6 +367,7 @@ class Overlay:
         self.app.goal.edit_modified(False)
     def make_status(self):
         frame=tk.Frame(self.body,bg=self.color(BG));frame.pack(fill="x",pady=(self.px(8),0))
+        self.status_frame=frame
         line=tk.Frame(frame,bg=self.color(BG));line.pack(fill="x")
         self.state_text=tk.StringVar(value="● 就绪 · 本地运行")
         self.status=self.label(line,fg=self.color("#9dd6c4"),anchor="w",textvariable=self.state_text)
@@ -453,20 +455,29 @@ class Overlay:
             self.canvas.coords(self.body_id,inset,inset)
         else:self.body_id=self.canvas.create_window(inset,inset,anchor="nw",window=self.body,width=w-2*inset,height=h-2*inset)
     def toggle(self,mode):
+        if self.mode=="settings":
+            self.close_appearance(mode);return
         self.set_mode("compact" if self.mode==mode else mode)
+    def mode_height(self,mode):
+        height={"compact":self.compact_height,"history":self.px(495),"details":self.px(735),
+                "settings":getattr(self,"settings_height",self.px(350))}[mode]
+        return max(1,min(height,self.root.winfo_screenheight()))
     def set_mode(self,mode):
+        if getattr(self,"settings_panel",None) is not None and mode!="settings":
+            self.close_appearance(mode);return
         self.mode=mode
         self.history.pack_forget();self.details.pack_forget()
-        if mode=="history":
-            self.history.pack(fill="both",expand=True);height=self.px(495)
-        elif mode=="details":
-            self.details.pack(fill="both",expand=True);height=self.px(735)
-        else:height=self.compact_height
-        height=max(1,min(height,self.root.winfo_screenheight()))
+        if mode=="settings":
+            self.composer_field.pack_forget();self.status_frame.pack_forget()
+            self.settings_panel.pack(fill="both",expand=True)
+        else:
+            if not self.composer_field.winfo_manager():self.composer_field.pack(fill="x",after=self.header_frame)
+            if not self.status_frame.winfo_manager():self.status_frame.pack(fill="x",pady=(self.px(8),0),after=self.composer_field)
+            if mode=="history":self.history.pack(fill="both",expand=True)
+            elif mode=="details":self.details.pack(fill="both",expand=True)
         self.icon_state(self.history_btn,mode=="history")
         self.icon_state(self.more_btn,mode=="details")
-        x=max(0,self.root.winfo_x());y=max(0,min(self.root.winfo_y(),self.root.winfo_screenheight()-height))
-        self.place_overlay(x,y,height)
+        self.place_overlay(self.root.winfo_x(),self.root.winfo_y(),self.mode_height(mode))
     def drag_start(self,event):
         self.drag=(event.x_root-self.root.winfo_x(),event.y_root-self.root.winfo_y())
     def drag_move(self,event):
@@ -487,13 +498,14 @@ class Overlay:
             if dimensions!=self.screen_size:
                 self.screen_size=dimensions
                 self.compact_height=min(self.px(185),dimensions[1])
-                target={"compact":self.compact_height,"history":self.px(495),"details":self.px(735)}[self.mode]
+                target=self.mode_height(self.mode)
                 self.place_overlay(self.root.winfo_x(),self.root.winfo_y(),target)
             self.root.after(1000,self.check_screen_bounds)
         except tk.TclError:pass
     def drag_end(self,event=None):
         if not self.drag:return
         self.drag=None
+        if self.mode=="settings":return
         self.root.update_idletasks()
         x,y=appearance.clamp_position(self.root.winfo_x(),self.root.winfo_y(),self.width,
                     self.height,self.root.winfo_screenwidth(),self.root.winfo_screenheight())
@@ -540,84 +552,91 @@ class Overlay:
                            settings.y if settings.y is not None else self.root.winfo_y(),self.height)
         if self.task_snapshot is not None:self.task_update(self.task_snapshot)
         else:self.status.configure(fg=self.color(ACCENT))
+    def close_appearance(self,mode=None,position=None):
+        pane=getattr(self,"settings_panel",None)
+        if pane is None:return
+        previous,x,y=self.settings_origin
+        self.settings_panel=None;self.settings_origin=None;self.settings_focus=None
+        pane.destroy()
+        self.set_mode(mode or previous)
+        self.place_overlay(*(position if position is not None else (x,y)),self.mode_height(self.mode))
+        self.app.goal.focus_set()
+
     def appearance_settings(self):
         if self._has_active_task():
             self.app.log("请先完成或停止任务、退出语音模式，再调整浮窗设置。");return
-        if getattr(self,"settings_window",None) is not None:
-            self.settings_window.lift();return
+        if getattr(self,"settings_panel",None) is not None:
+            self.reveal();return
         self.hide_tip()
         self.root.deiconify();self.root.lift();self.user_hidden=False
         self.root.update_idletasks()
-        win=tk.Toplevel(self.root);self.settings_window=win
-        win.title("ZDesk · 外观与位置设置");win.transient(self.root)
-        win.resizable(False,False);win.attributes("-topmost",True)
-        # Use a neutral, readable settings surface independent of the preview.
-        pane=tk.Frame(win,bg="#182331",padx=20,pady=17);pane.pack(fill="both",expand=True)
+        previous=self.mode
+        x,y=appearance.clamp_position(self.root.winfo_x(),self.root.winfo_y(),self.width,
+                                      self.mode_height(previous),self.root.winfo_screenwidth(),self.root.winfo_screenheight())
+        self.settings_origin=(previous,x,y)
+        # All settings are children of the existing island, not a new window.
+        pane=tk.Frame(self.body,bg=self.color(BG),padx=self.px(5),pady=self.px(3));self.settings_panel=pane
+        pane.grid_columnconfigure(1,weight=1)
         def label(text,**kw):
-            return tk.Label(pane,text=text,bg="#182331",fg="#edf4fc",font=self.font(10),**kw)
-        def close():
-            self.settings_window=None
-            try:win.grab_release()
-            except tk.TclError:pass
-            win.destroy()
+            fg=kw.pop("fg",self.color(TEXT))
+            return tk.Label(pane,text=text,bg=self.color(BG),fg=fg,font=self.font(10),**kw)
         def maxcoords():
-            return appearance.clamp_position(10**9,10**9,self.width,self.height,
+            return appearance.clamp_position(10**9,10**9,self.width,self.mode_height(previous),
                           self.root.winfo_screenwidth(),self.root.winfo_screenheight())
         maxx,maxy=maxcoords()
-        label("浮窗位置（屏幕左上角为 0, 0）").grid(row=0,column=0,columnspan=3,sticky="w",pady=(0,8))
-        xvar=tk.StringVar(value=str(max(0,min(maxx,self.root.winfo_x()))))
-        yvar=tk.StringVar(value=str(max(0,min(maxy,self.root.winfo_y()))))
+        label("外观设置 · 浮窗坐标",fg=self.color(ACCENT)).grid(row=0,column=0,columnspan=3,sticky="w",pady=(0,self.px(5)))
+        xvar=tk.StringVar(value=str(x));yvar=tk.StringVar(value=str(y))
         for r,name,var,limit in ((1,"X 坐标",xvar,maxx),(2,"Y 坐标",yvar,maxy)):
-            label(name).grid(row=r,column=0,sticky="w",pady=4)
-            ttk.Spinbox(pane,from_=0,to=limit,textvariable=var,width=12).grid(row=r,column=1,sticky="ew",padx=8)
-            label(f"0 – {limit}").grid(row=r,column=2,sticky="w")
-        label("自定义配色").grid(row=3,column=0,columnspan=3,sticky="w",pady=(16,6))
+            label(name).grid(row=r,column=0,sticky="w",pady=self.px(3))
+            spin=ttk.Spinbox(pane,from_=0,to=limit,textvariable=var,width=12)
+            spin.grid(row=r,column=1,sticky="ew",padx=self.px(6))
+            if r==1:self.settings_focus=spin
+            label(f"0 – {limit}",fg=self.color(MUTED)).grid(row=r,column=2,sticky="w")
+        label("配色 · 点击色块或输入 #RRGGBB",fg=self.color(ACCENT)).grid(row=3,column=0,columnspan=3,sticky="w",pady=(self.px(9),self.px(4)))
         bg=tk.StringVar(value=self.appearance.background);accent=tk.StringVar(value=self.appearance.accent)
-        swatches=[]
         def update_swatch(var,swatch):
             try:appearance.rgb(var.get());swatch.configure(bg=var.get())
             except (ValueError,tk.TclError):pass
-        def select(var):
-            try:appearance.rgb(var.get());initial=var.get()
-            except ValueError:initial="#19222f"
-            chosen=colorchooser.askcolor(color=initial,parent=win,title="选择颜色")[1]
-            if chosen:var.set(chosen)
-        for r,name,var in ((4,"主体背景色",bg),(5,"强调 / 边框色",accent)):
-            label(name).grid(row=r,column=0,sticky="w",pady=4)
-            row=tk.Frame(pane,bg="#182331");row.grid(row=r,column=1,sticky="ew",padx=8)
-            swatch=tk.Label(row,bg=var.get(),width=3,relief="solid",bd=1);swatch.pack(side="left",padx=(0,5))
-            ttk.Entry(row,textvariable=var,width=10).pack(side="left")
+        palettes=(("#19222f","#142b23","#34223a","#46252b","#e8edf5"),
+                  ("#8ad5ff","#9dd6c4","#c5a3ff","#fa77be","#ffc881"))
+        for i,(r,name,var) in enumerate(((4,"主体背景",bg),(6,"强调 / 边框",accent))):
+            label(name).grid(row=r,column=0,sticky="w",pady=self.px(2))
+            colors=tk.Frame(pane,bg=self.color(BG));colors.grid(row=r,column=1,columnspan=2,sticky="ew",padx=self.px(6))
+            swatch=tk.Label(colors,bg=var.get(),width=3,relief="solid",bd=1);swatch.pack(side="left",padx=(0,self.px(5)))
+            ttk.Entry(colors,textvariable=var,width=11).pack(side="left")
             var.trace_add("write",lambda *_,v=var,w=swatch:update_swatch(v,w))
-            ttk.Button(pane,text="选颜色",command=lambda v=var:select(v)).grid(row=r,column=2,sticky="ew")
-        message=label("超出范围时自动限制；应用后立即生效并记住设置。",wraplength=360,justify="left")
-        message.grid(row=6,column=0,columnspan=3,sticky="w",pady=(12,8))
+            presets=tk.Frame(pane,bg=self.color(BG));presets.grid(row=r+1,column=1,columnspan=2,sticky="w",padx=self.px(6),pady=(1,self.px(3)))
+            for color in palettes[i]:
+                tk.Button(presets,text=" ",width=3,bg=color,activebackground=color,bd=1,relief="flat",
+                          cursor="hand2",command=lambda v=var,c=color:v.set(c)).pack(side="left",padx=(0,self.px(4)))
+        message=label("超出范围自动限制；应用后即刻生效。",fg=self.color(MUTED),wraplength=max(180,self.width-self.px(52)),justify="left")
+        message.grid(row=8,column=0,columnspan=3,sticky="w",pady=(self.px(5),self.px(4)))
         def reset():
             mx,my=maxcoords()
             xvar.set(str(mx//2));yvar.set(str(min(my,self.px(34))))
             bg.set(appearance.DEFAULT_BG);accent.set(appearance.DEFAULT_ACCENT)
         def apply():
             try:
-                # Clamp again at apply time, since monitor resolution or mode
-                # may have changed while the settings dialog was open.
-                x,y=appearance.clamp_position(int(xvar.get()),int(yvar.get()),self.width,self.height,
+                # Settings expansion must not change the allowed coordinates
+                # for the normal mode to which the user will return.
+                x1,y1=appearance.clamp_position(int(xvar.get()),int(yvar.get()),self.width,self.mode_height(previous),
                               self.root.winfo_screenwidth(),self.root.winfo_screenheight())
-                settings=appearance.Appearance(x,y,bg.get().strip(),accent.get().strip()).checked()
+                settings=appearance.Appearance(x1,y1,bg.get().strip(),accent.get().strip()).checked()
                 saved=appearance.save(settings)
-                self.apply_appearance(saved)
-            except (ValueError,OSError,tk.TclError) as exc:
-                message.configure(text="无法应用："+str(exc),fg="#ffb0b5");return
-            close()
-            self.app.log(f"外观设置已保存 · 位置 X={x}, Y={y}")
-        buttons=tk.Frame(pane,bg="#182331");buttons.grid(row=7,column=0,columnspan=3,sticky="ew",pady=(4,0))
+            except (ValueError,OSError) as exc:
+                message.configure(text="无法应用："+str(exc),fg=self.color(DANGER));return
+            self.close_appearance(position=(x1,y1))
+            self.apply_appearance(saved)
+            self.app.log(f"外观设置已保存 · 位置 X={x1}, Y={y1}")
+        buttons=tk.Frame(pane,bg=self.color(BG));buttons.grid(row=9,column=0,columnspan=3,sticky="ew",pady=(self.px(2),0))
         ttk.Button(buttons,text="恢复默认",command=reset).pack(side="left")
         ttk.Button(buttons,text="应用",command=apply).pack(side="right")
-        ttk.Button(buttons,text="取消",command=close).pack(side="right",padx=6)
-        win.protocol("WM_DELETE_WINDOW",close);win.bind("<Escape>",lambda e:close())
-        win.update_idletasks()
-        w,h=win.winfo_reqwidth(),win.winfo_reqheight()
-        x,y=appearance.clamp_position(self.root.winfo_x()+20,self.root.winfo_y()+self.height+10,w,h,
-                                      self.root.winfo_screenwidth(),self.root.winfo_screenheight())
-        win.geometry(f"+{x}+{y}");win.grab_set();win.lift()
+        ttk.Button(buttons,text="取消",command=self.close_appearance).pack(side="right",padx=self.px(6))
+        self.root.update_idletasks()
+        self.settings_height=max(self.px(320),pane.winfo_reqheight()+self.header_frame.winfo_reqheight()+self.px(55))
+        self.set_mode("settings")
+        self.root.update_idletasks()
+        self.settings_focus.focus_set()
     def on_chat(self,text,tag):
         if tag=="user":
             self.reply="";self.reply_text.set("正在处理你的请求…")
@@ -723,8 +742,8 @@ class Overlay:
                     self.shortcut=val
                     self.hint.config(text="Ctrl+Shift+Space" if val else "托盘恢复")
                 elif kind=="toggle":
-                    if getattr(self,"settings_window",None) is not None:
-                        self.settings_window.lift();continue
+                    if getattr(self,"settings_panel",None) is not None:
+                        self.reveal();continue
                     if self._has_active_task():self.app.finish("已通过快捷键停止。")
                     elif self.user_hidden or self.root.state()=="withdrawn":self.reveal()
                     else:self.hide()
@@ -751,18 +770,21 @@ class Overlay:
         if hasattr(self,"height"):self.place_overlay(self.root.winfo_x(),self.root.winfo_y(),self.height)
         hwnd=USER.GetAncestor(self.root.winfo_id(),2)
         if hwnd:USER.SetForegroundWindow(hwnd)
-        self.app.goal.focus_force()
+        focus=getattr(self,"settings_focus",None)
+        (focus if focus is not None else self.app.goal).focus_force()
     def hide(self):
         if not self.tray_ready and not self.shortcut:
             self.app.log("系统托盘尚不可用，保留浮窗以便恢复。")
             return
         if self._has_active_task():self.app.finish("已停止。")
         self.hide_tip()
+        if getattr(self,"settings_panel",None) is not None:self.close_appearance()
         self.user_hidden=True
         self.set_composer_focus(False)
         self.root.withdraw()
     def escape(self,event=None):
         if self._has_active_task():self.app.finish("已通过 Esc 停止。")
+        elif self.mode=="settings":self.close_appearance()
         elif self.mode!="compact":self.set_mode("compact")
         else:self.hide()
         return "break"

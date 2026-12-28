@@ -40,7 +40,7 @@ class AppearanceTests(unittest.TestCase):
             tray._menu(100)
         self.assertIn((1,0,3,"设置…"),[x.args for x in append.call_args_list])
         self.assertEqual(tray.events.get_nowait(),("settings",True))
-    def test_settings_dialog_apply_and_restart_restore(self):
+    def test_inline_settings_apply_and_restart_restore(self):
         with tempfile.TemporaryDirectory() as tmp:
             path=Path(tmp)/"appearance.json"
             root=tk.Tk();root.withdraw()
@@ -49,7 +49,11 @@ class AppearanceTests(unittest.TestCase):
                     app=MagicMock()
                     overlay=ui.Overlay(app,root)
                     overlay.appearance_settings()
-                    win=overlay.settings_window
+                    win=overlay.settings_panel
+                    self.assertIs(win.winfo_toplevel(),root)
+                    self.assertEqual(overlay.mode,'settings')
+                    self.assertFalse(any(isinstance(w,tk.Toplevel) for w in root.winfo_children()))
+                    self.assertFalse(overlay.composer_field.winfo_manager())
                     def descendants(w):
                         for child in w.winfo_children():
                             yield child
@@ -59,13 +63,21 @@ class AppearanceTests(unittest.TestCase):
                     entries=[w for w in controls if isinstance(w,ttk.Entry) and not isinstance(w,ttk.Spinbox)]
                     self.assertEqual(len(spinners),2)
                     self.assertEqual(len(entries),2)
+                    apply_button=next(w for w in controls if isinstance(w,ttk.Button) and w.cget("text")=="应用")
+                    self.assertTrue(apply_button.winfo_ismapped())
+                    self.assertLessEqual(apply_button.winfo_rooty()+apply_button.winfo_height(),root.winfo_rooty()+root.winfo_height())
+                    color_button=next(w for w in controls if isinstance(w,tk.Button) and w.cget("bg")=="#142b23")
+                    color_button.invoke();self.assertEqual(entries[0].get(),"#142b23")
+                    self.assertFalse(any(isinstance(w,tk.Toplevel) for w in root.winfo_children()))
                     for widget,value in zip(spinners,("-200","999999")):
                         widget.delete(0,"end");widget.insert(0,value)
                     for widget,value in zip(entries,("#552244","#fa77be")):
                         widget.delete(0,"end");widget.insert(0,value)
                     next(w for w in controls if isinstance(w,ttk.Button) and w.cget("text")=="应用").invoke()
                     root.update_idletasks()
-                    self.assertIsNone(overlay.settings_window)
+                    self.assertIsNone(overlay.settings_panel)
+                    self.assertEqual(overlay.mode,"compact")
+                    self.assertTrue(overlay.composer_field.winfo_manager())
                     settings=a.load(path)
                     self.assertEqual((settings.x,settings.y),(0,root.winfo_screenheight()-overlay.height))
                     self.assertEqual(overlay.body.cget("bg"),"#552244")
@@ -74,11 +86,16 @@ class AppearanceTests(unittest.TestCase):
                     overlay.set_mode("history");root.update_idletasks()
                     self.assertLessEqual(root.winfo_y()+root.winfo_height(),root.winfo_screenheight())
                     overlay.appearance_settings()
-                    controls=list(descendants(overlay.settings_window))
+                    controls=list(descendants(overlay.settings_panel))
+                    self.assertIs(overlay.settings_panel.winfo_toplevel(),root)
                     next(w for w in controls if isinstance(w,ttk.Button) and w.cget("text")=="恢复默认").invoke()
                     next(w for w in controls if isinstance(w,ttk.Button) and w.cget("text")=="应用").invoke()
                     root.update_idletasks()
                     self.assertEqual(overlay.body.cget("bg"),a.DEFAULT_BG)
                     self.assertEqual(a.load(path).accent,a.DEFAULT_ACCENT)
+                    old=(root.winfo_x(),root.winfo_y(),overlay.mode)
+                    overlay.appearance_settings();overlay.escape();root.update_idletasks()
+                    self.assertEqual((root.winfo_x(),root.winfo_y(),overlay.mode),old)
+                    self.assertIsNone(overlay.settings_panel)
                 finally:root.destroy()
 if __name__=="__main__":unittest.main()
