@@ -34,8 +34,38 @@ PUBLIC_SEARCH=re.compile(r"^(?:(?:打开|启动)\s*(?:默认)?浏览器\s*(?:[�
 FOLDER=re.compile(r"^(?:把|将)?\s*(?:我(?:的)?)?\s*(?:桌面|下载文件夹|下载目录|文档文件夹|文档目录|(?:[A-Za-z]:[\\/][^<>|*?\r\n，,。；;“”\"]{1,220}))")
 SORT=re.compile(r"(?:按(?:照)?(?:文件)?(?:类型|后缀|格式)(?:整理|分类|归类)|(?:整理|分类|归类).{0,12}(?:按(?:照)?(?:文件)?(?:类型|后缀|格式))|(?:分类|归类)(?:一下)?$)")
 PROJECT=re.compile(r"(?:创建|新建|生成|编写|制作|写(?:一个|一份))\s*(?:一个|一份|简单的?|小型的?)?\s*(?:[A-Za-z+#.0-9]+\s*)?.{0,90}?(?:项目|工程|脚手架)")
-ARITH=re.compile(r"^(?:算(?:一下|一算)?|计算)\s*([0-9\s.+\-*/()%×÷乘除加减]{1,100})\s*(?:等于多少|是多少|的结果|结果)?$")
+ARITH=re.compile(r"^(?:算(?:一下|一算)?|计算(?:一下)?)\s*([0-9\s.+\-*/()%×÷乘除加减]{1,100})\s*(?:等于多少|是多少|的结果|结果)?$")
 FOLDER_NAMES={"桌面":"Desktop","下载文件夹":"Downloads","下载目录":"Downloads","文档文件夹":"Documents","文档目录":"Documents"}
+
+# Code editing scopes are user-authored absolute paths, never model guesses.
+_DEV_REQUEST=re.compile(r"^(编译并修复|检查并修复|编译检查|静态检查|语法检查|验证语法|分析|审查|阅读|理解|检查|修改|修复|完善|重构|优化|编译)(?:一下)?\s*(?:现有(?:的)?)?(?:代码项目|源代码|源码|源文件|代码|项目|工程)\s*")
+_DEV_VERIFY_WORDS=re.compile(r"编译检查|静态检查|语法检查|验证语法|静态校验|并编译|编译并修复")
+def development_request(s):
+    match=_DEV_REQUEST.match(s)
+    if not match:return None
+    verb=match[1];tail=s[match.end():].strip()
+    quoted=re.match(r'^[“"]([^”"\r\n]+)[”"]\s*(?:[，,；;：:]\s*)?(.*)$',tail)
+    if quoted:raw,detail=quoted[1],quoted[2].strip()
+    else:
+        bare=re.fullmatch(r'([A-Za-z]:[\\/][^<>|*?\r\n，,；;“”"]+?)(?:[，,；;]\s*(.+))?',tail)
+        if bare:raw,detail=bare[1].strip(),(bare[2] or "").strip()
+        else:
+            return Goal("clarify",s,detail="请指定要读取/修改的现有项目或源文件的本机绝对路径。建议用引号包住路径，并用逗号分隔修改要求。")
+    if (not re.fullmatch(r"[A-Za-z]:[\\/].{1,260}",raw) or ":" in raw[2:]
+            or any(part in ("..",".") for part in re.split(r"[\\/]",raw[2:]))):
+        return Goal("clarify",s,detail="请指定普通本机绝对路径，不能包含路径穿越、网络路径或设备路径。")
+    if re.search(r"删除|覆盖整个项目|上传|发布|发送|下载|安装|执行命令|运行脚本|启动程序|运行程序|运行代码|部署|提交",detail):
+        return Goal("clarify",s,detail="开发模式只读取明确源码、预览具体修改和静态编译检查；不会运行模型生成的程序、脚本或安装/上传文件。")
+    if verb in ("编译检查","静态检查","语法检查","验证语法","编译"):
+        return Goal("dev_verify",s,path=raw,subject=detail)
+    if verb in ("分析","审查","阅读","理解","检查"):
+        return Goal("dev_analyze",s,path=raw,subject=detail or "分析项目结构、主要功能及可验证的风险或问题")
+    checks=verb in ("编译并修复","检查并修复") or bool(_DEV_VERIFY_WORDS.search(detail))
+    if not detail and verb in ("编译并修复","检查并修复"):
+        detail="只修复静态语法或编译错误，保持项目已有功能"
+    if not detail:
+        return Goal("clarify",s,detail="请补充明确的修改目标或可复现的错误；不会在没有范围的情况下重写整个工程。")
+    return Goal("dev_edit",s,path=raw,subject=detail,detail="verify" if checks else "")
 
 def split_app(s):
     s=tasks.command_text(s)
@@ -68,6 +98,8 @@ def compile_goal(goal):
     No OS calls, safe to run for route previews. Specialize before generic action."""
     s=tasks.command_text(goal)
     if is_ordinary(s):return None
+    dev=development_request(s)
+    if dev is not None:return dev
     # Quoted user text is not a separate instruction; specialized text workflows
     # own quoted literals and do not pass their content to this fallback.
     if current_read(s):return Goal("screen_read",s)
@@ -101,6 +133,11 @@ def compile_goal(goal):
     if PROJECT.search(s) and re.match(r"^(?:打开|启动|创建|新建|生成|编写|制作|写)",s) and not re.search(r"删除|覆盖|安装|执行|运行|上传|发布|发送",s):
         return Goal("project",s,app=app)
     if ARITH.fullmatch(s):return Goal("calculate",s,subject=s)
+    # Keep the explicit current-window scope, but give the navigation
+    # executor only the literal requested operation (not the scope prefix).
+    literal=re.fullmatch(r"在\s*"+CURRENT+r"(?:里面|内部|内|里|中|上)?\s*(?:帮我)?((?:点击|单击|选择|查找|寻找|找到|定位).{1,80})",s)
+    if literal and not WRITE_OR_EXTERNAL.search(s):
+        return Goal("current_visual",s,subject=literal[1])
     if re.search(CURRENT,s) and (ACTION_AFTER.search(s) or re.search(r"^(?:请|帮我)?(?:在|把|将|修复|修好|找到|查找|处理|操作)",s)) and not WRITE_OR_EXTERNAL.search(s):
         return Goal("current_visual",s,subject=s)
     if re.search(r"^(?:看(?:看|一下|下)?|检查).{0,15}(?:屏幕|界面|窗口).{0,35}(?:修好|修复|处理)",s):

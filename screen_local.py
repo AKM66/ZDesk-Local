@@ -80,8 +80,21 @@ def probe(hwnd, cropped_image=None):
 class StaleControl(RuntimeError):pass
 
 def invoke_native(hwnd,evidence):
-    """Dispatch only a re-resolved, visible, same-window InvokePattern. Never retry uncertain dispatch."""
-    if evidence.get("source")!="uia" or not evidence.get("invokable") or not evidence.get("runtime_id"):
+    """Dispatch only a re-resolved, visible, same-window InvokePattern."""
+    return _native_dispatch(hwnd,evidence,"invoke")
+
+
+def invoke_scroll(hwnd,evidence,amount):
+    """A real UIA ScrollPattern moves its own container, not mouse coordinates."""
+    if type(amount) is not int or not 120<=abs(amount)<=600:
+        raise ValueError("原生滚动需明确方向及 120～600 的步幅")
+    if not can_scroll(evidence,amount):raise StaleControl("滚动容器无可靠状态或已达边界")
+    return _native_dispatch(hwnd,evidence,"scroll",amount)
+
+
+def _native_dispatch(hwnd,evidence,operation,amount=None):
+    """Revalidate before dispatch; never retry an uncertain native action."""
+    if evidence.get("source")!="uia" or not evidence.get("runtime_id") or operation=="invoke" and not evidence.get("invokable"):
         raise ValueError("没有稳定的本地 UIA 调用目标")
     if evidence.get("clipped"):raise StaleControl("控件仅部分可见，需重新观察完整控件")
     want={"runtime_id":evidence["runtime_id"],"text":evidence["text"],"rect":list(evidence["rect"]),
@@ -89,6 +102,9 @@ def invoke_native(hwnd,evidence):
           "label_origin":evidence.get("label_origin","name")}
     for key in ("process_id","native_role","automation_id","class_name"):
         if key in evidence:want[key]=evidence[key]
+    if operation=="scroll":
+        want.update(operation="scroll",amount=amount,scroll_v_percent=evidence["scroll_v_percent"],
+                    scroll_v_view=evidence.get("scroll_v_view"))
     payload={"hwnd":int(hwnd),"invoke":want}
     try:
         proc=subprocess.run(helper_command(),input=json.dumps(payload,ensure_ascii=False),text=True,encoding="utf-8",capture_output=True,timeout=8,creationflags=getattr(subprocess,"CREATE_NO_WINDOW",0))
@@ -100,6 +116,32 @@ def invoke_native(hwnd,evidence):
         if result.get("dispatched"):raise RuntimeError("UIA 调用可能已发出，未重复执行："+detail)
         raise StaleControl("稳定控件验证未通过："+detail)
     return True
+
+def can_scroll(t,amount):
+    """Only actual native scroll states, with a direction that can progress."""
+    p=t.get("scroll_v_percent")
+    return (type(amount) is int and 120<=abs(amount)<=600 and t.get("source")=="uia"
+            and bool(t.get("runtime_id")) and not t.get("clipped") and t.get("scroll_vertical") is True
+            and type(p) in (int,float) and math.isfinite(p) and 0<=p<=100
+            and (p<99.7 if amount<0 else p>.3))
+
+
+def same_native_identity(a,b):
+    return (a.get("source")==b.get("source")=="uia" and bool(a.get("runtime_id"))
+            and a.get("runtime_id")==b.get("runtime_id")
+            and all(a.get(key)==b.get(key) for key in ("native_role","native_name","class_name","process_id","automation_id")))
+
+
+def scroll_progress(before,after,amount):
+    """Fresh, same-provider scroll movement in requested direction; never pixels alone."""
+    if not can_scroll(before,amount):return False
+    matches=[t for t in after if same_native_identity(before,t) and not t.get("clipped")]
+    if len(matches)!=1:return False
+    p=matches[0].get("scroll_v_percent")
+    if type(p) not in (int,float) or not math.isfinite(p) or not 0<=p<=100:return False
+    # Compare stable provider state, independent of animated page pixels.
+    return p-before["scroll_v_percent"]>.15 if amount<0 else before["scroll_v_percent"]-p>.15
+
 
 def canonical(s):
     return re.sub(r"[\s\u200b]+", "", str(s or "")).casefold().strip("“”‘’\"'")
@@ -192,7 +234,7 @@ def make_targets(data, box):
         for obj in items[:(140 if source=="uia" else 220)]:
             label=str(obj.get("text","")).strip()[:100]
             role=str(obj.get("role",""))[:30]
-            if not label and not (source=="uia" and (role in ("Edit","Document") or role in INTERACTIVE and obj.get("runtime_id"))):
+            if not label and not (source=="uia" and (role in ("Edit","Document") or (role in INTERACTIVE or obj.get("scroll_vertical")) and obj.get("runtime_id"))):
                 continue
             r=obj.get("rect")
             if source=="ocr" and isinstance(r,list) and len(r)==4:
@@ -214,6 +256,11 @@ def make_targets(data, box):
                 if type(obj.get("process_id")) is int and obj["process_id"]>0:entry["process_id"]=obj["process_id"]
                 if type(obj.get("selected")) is bool:entry["selected"]=obj["selected"]
                 if obj.get("toggle_state") in ("On","Off","Indeterminate"):entry["toggle_state"]=obj["toggle_state"]
+                if obj.get("scroll_vertical") is True:
+                    p=obj.get("scroll_v_percent");view=obj.get("scroll_v_view")
+                    if type(p) in (int,float) and math.isfinite(p) and 0<=p<=100:
+                        entry["scroll_vertical"]=True;entry["scroll_v_percent"]=round(float(p),2)
+                        if type(view) in (int,float) and math.isfinite(view) and 0<=view<=100:entry["scroll_v_view"]=round(float(view),2)
                 if obj.get("expand_state") in ("Expanded","Collapsed","PartiallyExpanded","LeafNode"):entry["expand_state"]=obj["expand_state"]
                 # Never use a clipped native control's center as an automatic hit.
                 if raw_rect is not None and any(abs(float(a)-b)>2 for a,b in zip(raw_rect,r)):entry["clipped"]=True
@@ -487,7 +534,7 @@ def select_targets(goal,targets,limit=32):
         match=bool(label and any(x in g for x in _target_terms(label))) or bool(g and g in label)
         native=t.get("source")=="uia" and t.get("role") in INTERACTIVE
         return (int(match),int(t.get("focused",False)),int(native and bool(t.get("invokable") and t.get("runtime_id"))),
-                int(native),int(not t.get("clipped")),int(t.get("role") in ("region","phrase","line")),int(bool(label)))
+                int(native or bool(t.get("scroll_vertical"))),int(not t.get("clipped")),int(t.get("role") in ("region","phrase","line")),int(bool(label)))
     # Same exact label and physical control may be reported by UIA and OCR.
     # Group aliases with agreeing geometry, but retain genuinely distinct
     # locations so the planner cannot confuse a duplicate label with uniqueness.
@@ -513,6 +560,7 @@ def target_payload(goal,targets):
         if t["focused"]:item["focused"]=True
         if t.get("value"):item["value"]=t["value"][:100]
         if t.get("automation_id"):item["automation_id"]=t["automation_id"][:40]
+        if t.get("scroll_vertical"):item.update(scroll_vertical=True,scroll_v_percent=t["scroll_v_percent"])
         result.append(item)
     return result
 
@@ -587,6 +635,8 @@ def resolve_action(result, targets, box, vision=False):
     if not isinstance(result,dict):
         raise ValueError("模型没有返回 JSON 对象")
     action=dict(result)
+    # Internal flags are derived from observed native data, never model input.
+    action.pop("native_scroll",None)
     kind=action.get("action")
     if kind in ("click","scroll","move","double_click","right_click","drag"):
         found=next((t for t in targets if t["id"]==action.get("target")),None)
@@ -596,8 +646,13 @@ def resolve_action(result, targets, box, vision=False):
             r=found["rect"]
             action["x"],action["y"]=(r[0]+r[2])//2,(r[1]+r[3])//2
             action["evidence"] = found
-            if found.get("source")=="region" or found.get("label_origin") in ("unlabeled","labeled_by") or found.get("clipped"):
+            native_scroll=kind=="scroll" and can_scroll(found,action.get("amount"))
+            if native_scroll:action["native_scroll"]=True
+            if found.get("source")=="region" or found.get("label_origin") in ("unlabeled","labeled_by") and not native_scroll or found.get("clipped"):
                 action["manual_only"]=True
+            if kind=="scroll" and found.get("scroll_vertical") and not native_scroll:
+                raise ValueError("原生滚动方向无确认进展或已到边界")
+            if kind=="scroll" and not native_scroll:action["manual_only"]=True
             if kind in ("click","double_click","right_click","drag") and found.get("text"):
                 same_label=[t for t in targets if canonical(t.get("text","")) in _target_terms(found["text"]) and (t["source"]=="ocr" or t["role"] in INTERACTIVE)]
                 if len(control_groups(same_label))!=1:action["manual_only"]=True
@@ -632,6 +687,8 @@ def resolve_action(result, targets, box, vision=False):
 
 def screen_still_matches(old, new, action):
     if old.size!=new.size:return False
+    if action.get("native_scroll") and action.get("action")=="scroll":
+        return can_scroll(action.get("evidence",{}),action.get("amount"))
     if action.get("action") not in ("click","scroll","move","double_click","right_click","drag"):return True
     x,y=action["x"],action["y"]
     r=action.get("evidence",{}).get("rect")

@@ -60,10 +60,25 @@ public static class ZDeskForeground {
             [Math]::Abs($rect.Top-[double]$old[1]) -gt 12 -or [Math]::Abs($rect.Right-[double]$old[2]) -gt 12 -or
             [Math]::Abs($rect.Bottom-[double]$old[3]) -gt 12) { throw 'UIA control position changed' }
         $pattern=$null
-        if (-not $match.TryGetCurrentPattern([Windows.Automation.InvokePattern]::Pattern,[ref]$pattern)) {throw 'Control no longer supports native InvokePattern'}
-        if ([ZDeskForeground]::GetForegroundWindow() -ne $hwnd) { throw 'Foreground window changed just before action' }
-        $answer.dispatched=$true
-        $pattern.Invoke()
+        if ($want.operation -eq 'scroll') {
+            if (-not $match.TryGetCurrentPattern([Windows.Automation.ScrollPattern]::Pattern,[ref]$pattern)) {throw 'Control no longer supports native ScrollPattern'}
+            $sp=$pattern.Current
+            if (-not $sp.VerticallyScrollable) {throw 'Vertical scrolling unavailable'}
+            $percent=[double]$sp.VerticalScrollPercent
+            if ([Math]::Abs($percent-[double]$want.scroll_v_percent) -gt 0.3) {throw 'Scroll position changed after observation'}
+            if ($want.scroll_v_view -ne $null -and [Math]::Abs($sp.VerticalViewSize-[double]$want.scroll_v_view) -gt 0.5) {throw 'Scroll viewport changed after observation'}
+            $amount=[int]$want.amount
+            if ([Math]::Abs($amount) -lt 120 -or [Math]::Abs($amount) -gt 600 -or ($amount -lt 0 -and $percent -ge 99.7) -or ($amount -gt 0 -and $percent -le 0.3)) {throw 'Scroll direction or bound invalid'}
+            $move=if($amount -lt 0){if([Math]::Abs($amount) -ge 480){[Windows.Automation.ScrollAmount]::LargeIncrement}else{[Windows.Automation.ScrollAmount]::SmallIncrement}}else{if([Math]::Abs($amount) -ge 480){[Windows.Automation.ScrollAmount]::LargeDecrement}else{[Windows.Automation.ScrollAmount]::SmallDecrement}}
+            if ([ZDeskForeground]::GetForegroundWindow() -ne $hwnd) {throw 'Foreground window changed just before action'}
+            $answer.dispatched=$true
+            $pattern.Scroll([Windows.Automation.ScrollAmount]::NoAmount,$move)
+        } else {
+            if (-not $match.TryGetCurrentPattern([Windows.Automation.InvokePattern]::Pattern,[ref]$pattern)) {throw 'Control no longer supports native InvokePattern'}
+            if ([ZDeskForeground]::GetForegroundWindow() -ne $hwnd) { throw 'Foreground window changed just before action' }
+            $answer.dispatched=$true
+            $pattern.Invoke()
+        }
         $answer.ok=$true;$answer.error=''
     } catch { $answer.error=$_.Exception.Message }
     $answer | ConvertTo-Json -Compress
@@ -104,8 +119,18 @@ try {
                         } catch {}
                     }
                 }
+                $scrollV=$false;$scrollP=-1.0;$scrollView=-1.0
+                if ($role -in @('Pane','Custom','List','Tree','DataGrid','Document','Group') -and -not $c.IsOffscreen -and $c.IsEnabled) {
+                    try {
+                        $sp=$null
+                        if ($e.TryGetCurrentPattern([Windows.Automation.ScrollPattern]::Pattern,[ref]$sp) -and $sp.Current.VerticallyScrollable) {
+                            $scrollV=$true;$scrollP=[double]$sp.Current.VerticalScrollPercent;$scrollView=[double]$sp.Current.VerticalViewSize
+                            if ($controls -notcontains $role) {$role='ScrollContainer'}
+                        }
+                    } catch {}
+                }
                 $name = ([string]$c.Name).Trim()
-                if ($controls -contains $role -and -not $c.IsOffscreen -and -not $c.IsPassword -and $c.IsEnabled) {
+                if (($controls -contains $role -or $scrollV) -and -not $c.IsOffscreen -and -not $c.IsPassword -and $c.IsEnabled) {
                     $label=$name.Trim();$origin='name'
                     if (-not $label -and $role -notin @('Text','Document','Edit')) {
                         try { $help=([string]$c.HelpText).Trim() } catch { $help='' }
@@ -149,7 +174,7 @@ try {
                         try {$p=$null;if($e.TryGetCurrentPattern([Windows.Automation.SelectionItemPattern]::Pattern,[ref]$p)){$selected=[bool]$p.Current.IsSelected}}catch{}
                         try {$p=$null;if($e.TryGetCurrentPattern([Windows.Automation.TogglePattern]::Pattern,[ref]$p)){$toggle=[string]$p.Current.ToggleState}}catch{}
                         try {$p=$null;if($e.TryGetCurrentPattern([Windows.Automation.ExpandCollapsePattern]::Pattern,[ref]$p)){$expanded=[string]$p.Current.ExpandCollapseState}}catch{}
-                        $uia.Add([ordered]@{source='uia';text=$label.Substring(0,[Math]::Min(100,$label.Length));native_name=$name.Substring(0,[Math]::Min(100,$name.Length)).Trim();label_origin=$origin;native_role=$nativeRole;class_name=$className.Substring(0,[Math]::Min(80,$className.Length));process_id=[int]$c.ProcessId;selected=$selected;toggle_state=$toggle;expand_state=$expanded;role=$role;rect=@([int]$b.Left,[int]$b.Top,[int]$b.Right,[int]$b.Bottom);focused=[bool]$c.HasKeyboardFocus;editable=$editable;runtime_id=$runtime;invokable=[bool]$invokable;automation_id=$automationId.Substring(0,[Math]::Min(80,$automationId.Length));value=$value.Substring(0,[Math]::Min(300,$value.Length));value_known=[bool]$valueKnown})
+                        $uia.Add([ordered]@{source='uia';text=$label.Substring(0,[Math]::Min(100,$label.Length));native_name=$name.Substring(0,[Math]::Min(100,$name.Length)).Trim();label_origin=$origin;native_role=$nativeRole;scroll_vertical=$scrollV;scroll_v_percent=$scrollP;scroll_v_view=$scrollView;class_name=$className.Substring(0,[Math]::Min(80,$className.Length));process_id=[int]$c.ProcessId;selected=$selected;toggle_state=$toggle;expand_state=$expanded;role=$role;rect=@([int]$b.Left,[int]$b.Top,[int]$b.Right,[int]$b.Bottom);focused=[bool]$c.HasKeyboardFocus;editable=$editable;runtime_id=$runtime;invokable=[bool]$invokable;automation_id=$automationId.Substring(0,[Math]::Min(80,$automationId.Length));value=$value.Substring(0,[Math]::Min(300,$value.Length));value_known=[bool]$valueKnown})
                     }
                 }
                 $child=$walker.GetFirstChild($e)

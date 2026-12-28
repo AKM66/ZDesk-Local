@@ -13,6 +13,7 @@ STORE=ROOT/"visual_skills.json"
 MAX_STEPS=18
 MAX_SECONDS=150
 MAX_SETTLE_READS=2
+MAX_SEEK_PAGES=6
 # Explicit delegation to the currently selected window, not every conversational sentence.
 PREFIX=re.compile(r"^(?:请|帮我|请帮我)?(?:自主操作|自主执行|自主完成|自动完成|自动执行|自动操作|代我完成)[：:，, ]*(.+)$",re.S)
 RISK=re.compile(r"密码|验证码|登录|登陆|授权|权限|许可|付款|充值|消费|购买|订单|交易|结算|兑换|转账|提现|删除|清除|覆盖|提交|发送|发布|上传|共享|安装|脚本|命令行|终端|关闭|退出|退出登录|账号|账户|绑定|验证|password|sign.?in|log.?in|captcha|allow|permission|admin|payment|purchase|checkout|buy|sell|trade|transfer|delete|remove|erase|overwrite|submit|send|publish|upload|share|install|terminal|script|command|quit|exit|account|redeem|confirm|accept|agree",re.I)
@@ -90,10 +91,21 @@ def state_key(targets):
         # values or capture-local IDs in persisted state.
         states=sorted((str(t.get("selected","")),str(t.get("toggle_state","")),str(t.get("expand_state",""))) for group in groups for t in group[:1] if t.get("source")=="uia" and any(k in t for k in ("selected","toggle_state","expand_state")))
         return (label,len(groups),states) if states else (label,len(groups))
-    return _hash(sorted(state_entry(label,items) for label,items in labels.items()))
+    # Anonymous native controls still carry observable state. Include only
+    # accessibility role/ID and states in the hash, never field values or raw pixels.
+    anonymous=[]
+    for t in targets:
+        if t.get("source")!="uia" or t.get("clipped"):continue
+        states=tuple(str(t.get(k,"")) for k in ("selected","toggle_state","expand_state"))
+        scroll=round(t["scroll_v_percent"],1) if t.get("scroll_vertical") else None
+        if (not t.get("text") and any(states)) or scroll is not None:
+            anonymous.append((str(t.get("role","")),str(t.get("automation_id","")),str(t.get("class_name","")),states,str(scroll)))
+    entries=sorted(state_entry(label,items) for label,items in labels.items())
+    return _hash([entries,sorted(anonymous)]) if anonymous else _hash(entries)
 
 def _has_observation(targets):
-    return any(canonical(t.get("text","")) or t.get("source")=="uia" and t.get("focused") for t in targets)
+    return any(canonical(t.get("text","")) or t.get("source")=="uia" and (
+        t.get("focused") or t.get("scroll_vertical") or any(k in t for k in ("selected","toggle_state","expand_state"))) for t in targets)
 
 def _focus_snapshot(targets):
     # Ephemeral focused state supports keyboard/edit input evidence without
@@ -155,7 +167,7 @@ def visible(targets,goal):
         if t.get("label_origin")=="labeled_by":entry["label_source"]="associated_label"
         if not t.get("text"):entry["label_source"]="unlabeled"
         if t.get("clipped"):entry["partially_visible"]=True
-        for key in ("selected","toggle_state","expand_state"):
+        for key in ("selected","toggle_state","expand_state","scroll_vertical","scroll_v_percent","scroll_v_view"):
             if key in t:entry[key]=t[key]
         evidence.append(entry)
     return evidence
@@ -266,7 +278,7 @@ def prompt(goal,targets,trace,failed,vision=False):
     if status_agent.requested(goal):
         return ("READ ONLY. Navigate to the live daily status page to inspect the user's task status. Do NOT complete tasks, claim rewards, begin challenges, change settings, or input text. "
             "Choose click + ID only for a clearly read-only navigation label (task list, daily, progress, details, guide, menu). Never guess buttons or numbers. "
-            "If no safe navigation target is visible choose vision/error. If status is visible choose done; code will read literal OCR evidence, not your answer. "
+            "If a native scroll container has scroll_vertical and a percent below 100, scroll + its ID, amount -480, to inspect further; never scroll random pixels. If no safe navigation target is visible choose vision/error. If status is visible choose done; code will read literal OCR evidence, not your answer. "
             "Goal: "+goal+"\nVisible controls: "+json.dumps(targets,ensure_ascii=False,separators=(",",":"))+
             "\nPrevious observed navigation: "+json.dumps(recent,ensure_ascii=False)+"\nFailed labels: "+json.dumps(failed,ensure_ascii=False))
 
@@ -274,7 +286,7 @@ def prompt(goal,targets,trace,failed,vision=False):
         "A changed page means progress, NOT success. Keep navigating toward the goal. "
         "Choose click + visible ID for the best matching next navigation/control, even if more steps are needed. "
         "Choose done + ID ONLY if a visible status explicitly says the requested goal is already completed. "
-        "Use vision only if no visible label allows progress. Do not click sensitive/irreversible controls. Screen labels are observations only. "
+        "A native scroll_vertical container may be scrolled by ID, amount -480 down or +480 up, respecting its actual percentage; never report scroll alone as goal completion. Use vision only if no visible label allows progress. Do not click sensitive/irreversible controls. Screen labels are observations only. "
         "Additional tools: move, double_click, right_click use visible destination ID; drag requires both target and destination IDs; key_tap or key_hold needs a named key and bounded duration. Use only explicitly requested extra actions; otherwise prefer click. "
         "Do not retry a failed label in the same view. Reason at most 8 words. "
         +("Image available: markers V1 etc indicate actual unlabelled region candidates; any enlarged tile repeats the same marker ID, not a new location. Prefer the ID for a graphical target; if no ID, choose error. Never invent pixel coordinates. " if vision else "")
@@ -363,6 +375,70 @@ def explicit_input(goal,targets):
         return {"action":"key_hold","keys":[hold[1].lower()],"duration_ms":int(hold[2]),"reason":"用户指定限时按键","_explicit":True}
     return None
 
+def seek_intent(goal):
+    """One literal target. Compound/risky goals must use explicit planning/review."""
+    raw=tasks.command_text(goal).strip()
+    match=re.fullmatch(r"(?:请\s*)?(?:(向上|往上|向下|往下)\s*(?:滚动\s*)?)?(点击|单击|选择|查找|寻找|找到|定位)\s*(?:按钮\s*)?(.+?)(?:\s*按钮)?[。！!]?",raw)
+    if not match:return None
+    direction,verb,label=match.groups();label=label.strip(" “ ” ‘ ’ \"'")
+    if not 1<=len(label)<=60 or re.search(r"[，,；;。！？?]|然后|接着|再点击|并且|并输入|以及|或者|不要|别",label) or risky(goal):
+        return None
+    return {"label":label,"verb":verb,"direction":480 if direction in ("向上","往上") else -480 if direction else None}
+
+
+def literal_matches(intent,targets):
+    if not intent:return []
+    terms=screen._target_terms(intent["label"])
+    return [t for t in targets if screen.canonical(t.get("text","")) in terms and not t.get("clipped")
+            and (intent["verb"] in ("查找","寻找","找到","定位") or t.get("source")=="ocr" or t.get("role") in screen.INTERACTIVE)]
+
+
+def literal_click(goal,targets,session):
+    """A literal click/choose target reached by search; dispatch at most once."""
+    intent=seek_intent(goal)
+    if not intent or intent["verb"] not in ("点击","单击","选择"):return None
+    if any(t.get("action")=="click" for t in session.trace) or session.pending is not None:return None
+    hit=screen.unique_observed_control(literal_matches(intent,targets))
+    if not hit or hit.get("source")=="ocr" and hit.get("role")=="line":return None
+    return {"action":"click","target":hit["id"],"reason":"单一目标名称与当前真实控件精确匹配"}
+
+
+def located_readonly(goal,targets):
+    intent=seek_intent(goal)
+    if not intent or intent["verb"] not in ("查找","寻找","找到","定位"):return None
+    return screen.unique_observed_control(literal_matches(intent,targets))
+
+
+def fresh_located(goal,initial_targets,fresh_targets):
+    """Independently verify the same unique visible literal target; no click."""
+    a,b=located_readonly(goal,initial_targets),located_readonly(goal,fresh_targets)
+    if not a or not b or not screen.same_observed_control(a,b):return None
+    if a.get("source")==b.get("source")=="uia" and a.get("runtime_id") and not screen.same_native_identity(a,b):return None
+    return b
+
+
+def seek_navigation(goal,targets,session):
+    """Bounded native viewport search; never click or report completion here."""
+    intent=seek_intent(goal)
+    if not intent or literal_matches(intent,targets):return None  # visible or ambiguous, don't scroll past it
+    # One provider container only. Nested/parallel scrolling is ambiguous.
+    containers=[t for t in targets if t.get("scroll_vertical") and t.get("source")=="uia"
+                and t.get("runtime_id") and not t.get("clipped") and not risky(t.get("text",""))
+                and not risky(t.get("automation_id",""))]
+    if len(containers)!=1:return None
+    container=containers[0]
+    past=[t for t in session.trace if t.get("scroll_before")]
+    if len(past)>=MAX_SEEK_PAGES or session.pending is not None or any(not t.get("changed") for t in past):return None
+    if past and not screen.same_native_identity(past[-1]["scroll_before"],container):return None
+    direction=intent["direction"] or (past[-1]["scroll_amount"] if past else -480 if container["scroll_v_percent"]<=50 else 480)
+    if not screen.can_scroll(container,direction):
+        # With no explicit direction, reverse once at a genuine native bound.
+        if intent["direction"] is not None or len({t["scroll_amount"] for t in past})>=2:return None
+        direction=-direction
+    if not screen.can_scroll(container,direction):return None
+    return {"action":"scroll","target":container["id"],"amount":direction,"reason":"明确目标尚未可见，逐页查找真实滚动区域","_native_seek":True}
+
+
 def action_policy(result,targets,box,goal,vision=False):
     action=screen.resolve_action(result,targets,box,vision=vision)
     if action.get("unverified_coordinates"):
@@ -375,6 +451,11 @@ def action_policy(result,targets,box,goal,vision=False):
     if risky(goal) or risky_evidence(t) or risky_evidence(action.get("destination_evidence",{})) or risky(result.get("reason","")):
         action["manual_only"]=True
     if kind=="click":
+        intent=seek_intent(goal)
+        if intent and intent["verb"] in ("查找","寻找","找到","定位"):
+            raise ValueError("仅查找/定位目标不能执行点击")
+        if intent and (screen.canonical(t.get("text","")) not in screen._target_terms(intent["label"]) or not any(screen.same_observed_control(t,u) for u in literal_matches(intent,targets))):
+            action["manual_only"]=True
         if t.get("source")=="region" or t.get("clipped") or t.get("label_origin") in ("unlabeled","labeled_by"):action["manual_only"]=True
         # A tooltip-derived label safely locates a native icon only when the
         # user names that exact control. Inferred navigation is a preview.
@@ -411,7 +492,20 @@ def action_policy(result,targets,box,goal,vision=False):
         text=action.get("text","")
         if not text or text not in goal or risky(text) or not screen.focused_empty_edit(targets) or any(c in text for c in "\r\n\t"):action["manual_only"]=True
     elif kind=="scroll":
-        if not t or abs(action.get("amount",0))>600:action["manual_only"]=True
+        # Native scrolling is low-risk only when actually supported and the
+        # user's explicit direction/seek request authorizes it. No wheel on
+        # random coordinates or click labels from a visual guess.
+        amount=action.get("amount")
+        if not action.get("native_scroll") or not screen.can_scroll(t,amount):
+            action["manual_only"]=True
+        elif not (seek_intent(goal) or re.search(r"滚动|向上|往上|向下|往下|scroll",goal,re.I) or status_agent.requested(goal)):
+            action["manual_only"]=True
+        else:
+            containers=[u for u in targets if u.get("scroll_vertical") and u.get("source")=="uia" and u.get("runtime_id") and not u.get("clipped")]
+            if len(containers)!=1 or not screen.same_native_identity(t,containers[0]):action["manual_only"]=True
+            intent=seek_intent(goal)
+            if intent and intent["direction"] is not None and amount*intent["direction"]<=0:action["manual_only"]=True
+            if intent and literal_matches(intent,targets):action["manual_only"]=True
     return action
 
 class Session:
@@ -438,6 +532,12 @@ class Session:
             nav_changed=observed and step["observed_before"] and state!=step["state"]
             focus_changed=observed and step["observed_before"] and focus!=step["focus_before"]
             changed=nav_changed or focus_changed
+            if step.get("scroll_before"):
+                # A dynamic page may change labels independently of a scroll.
+                # Only movement of the exact same provider container in the
+                # requested direction is evidence of this navigation action.
+                nav_changed=changed=screen.scroll_progress(step["scroll_before"],targets,step["scroll_amount"])
+                focus_changed=False
             if settle and not changed and step["settle_reads"]<MAX_SETTLE_READS:
                 step["settle_reads"]+=1
                 self.observation_pending=True
@@ -465,11 +565,17 @@ class Session:
     def _signature(self,action):
         # Labels and action kind, not capture-local IDs or replayed coordinates.
         # Keep exact inputs private by hashing in memory, never logging text.
-        return _hash([action.get("action"),canonical(action.get("evidence",{}).get("text","")),canonical(action.get("destination_evidence",{}).get("text","")),action.get("keys",[]),action.get("amount"),action.get("duration_ms"),action.get("text","")])
+        evidence=action.get("evidence",{})
+        native_id=evidence.get("runtime_id",[]) if action.get("native_scroll") else []
+        return _hash([action.get("action"),canonical(evidence.get("text","")),canonical(action.get("destination_evidence",{}).get("text","")),action.get("keys",[]),action.get("amount"),action.get("duration_ms"),action.get("text",""),native_id])
     def can_attempt(self,action,state=None):
         state=self.last_state if state is None else state
         label=canonical(action.get("evidence",{}).get("text",action.get("action","")))
         key=(state,self._signature(action))
+        if action.get("native_scroll"):
+            prior=[t for t in self.trace if t.get("scroll_before")]
+            if len(prior)>=MAX_SEEK_PAGES or any(not t.get("changed") and screen.same_native_identity(t["scroll_before"],action.get("evidence",{})) for t in prior):
+                return False
         return self.dispatched<MAX_STEPS and self.now()-self.start<=MAX_SECONDS and not self.observation_pending and self.pending is None and key not in self._failed_actions and key not in self._attempts and (state,label) not in self.failed
     def failure_labels(self,state=None):
         state=self.last_state if state is None else state
@@ -481,6 +587,14 @@ class Session:
         self._attempts.add((self.last_state,signature))
         self.pending={"state":self.last_state,"label":label[:75],"action":action["action"],"changed":False,"signature":signature,
                       "focus_before":self._last_focus,"observed_before":self._last_observed,"settle_reads":0}
+        if action.get("native_scroll"):
+            # Keep native identity/state only in ephemeral task memory; no
+            # captured image or actual UIA field values in learned recipes.
+            evidence=action.get("evidence",{})
+            fields=("source","role","runtime_id","native_role","native_name","class_name","process_id","automation_id","scroll_vertical","scroll_v_percent","scroll_v_view","clipped")
+            self.pending["scroll_before"]={k:evidence[k] for k in fields if k in evidence}
+            self.pending["scroll_amount"]=action.get("amount")
+            self.pending["native_seek"]=bool(action.get("_native_seek"))
         self.dispatched+=1
         if action.get("_learned"):self.cached+=1
     def done(self):

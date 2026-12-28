@@ -456,7 +456,7 @@ class VoiceBackend:
                     self._listen_after=max(self._listen_after,time.monotonic()+self._audio_tail_seconds)
             self._serial.release()
 
-    def push_to_talk(self,released,cancelled=lambda:False,ready=lambda:None):
+    def push_to_talk(self,released,cancelled=lambda:False,ready=lambda:None,diagnostic_metrics=None):
         """Capture in RAM until release, then decode without reopening the mic."""
         with self._lock:
             generation=self._generation
@@ -469,7 +469,10 @@ class VoiceBackend:
                 return {"text":"","listen_outcome":"silence","ptt":True}
             def aborted():
                 with self._lock:return self._disposed or generation!=self._generation or cancelled()
-            pcm,status=ptt_local.capture_pcm(released,aborted,ready)
+            if diagnostic_metrics is None:
+                pcm,status=ptt_local.capture_pcm(released,aborted,ready)
+            else:
+                pcm,status=ptt_local.capture_pcm(released,aborted,ready,diagnostic_metrics)
             with self._lock:self._check(generation,cancelled)
         finally:self._serial.release()
         if status!="speech" or not pcm:return {"text":"","listen_outcome":status}
@@ -481,7 +484,11 @@ class VoiceBackend:
         encoded=base64.b64encode(pcm).decode("ascii")
         # The generation belongs to the captured buffer; a cancel between
         # releasing the device and obtaining the decode lock must discard it.
-        result=self.call("transcribe_pcm",encoded,cancelled,timeout=35,expected_generation=generation)
+        decode_started=time.perf_counter()
+        try:result=self.call("transcribe_pcm",encoded,cancelled,timeout=35,expected_generation=generation)
+        finally:
+            if diagnostic_metrics is not None:
+                diagnostic_metrics["decode_ms"]=round((time.perf_counter()-decode_started)*1000,1)
         with self._lock:self._check(generation,cancelled)
         result["captured_seconds"]=len(samples)/ptt_local.RATE
         result.setdefault("speech_seconds",result["captured_seconds"])
@@ -489,6 +496,35 @@ class VoiceBackend:
         if not result.get("text") and not result.get("listen_outcome"):
             result["listen_outcome"]="unclear"
         return result
+    def ptt_selfcheck(self,released,cancelled=lambda:False,ready=lambda:None):
+        """Explicitly armed PTT diagnostic: return transcription + evidence only.
+
+        Does not call the command router, speak, upload, or store audio.
+        The caller must exclusively arm this for an explicit user selfcheck.
+        """
+        with self._lock:
+            generation=self._generation
+            self._check(generation,cancelled)
+        started=time.perf_counter()
+        metrics={"device_opened":False,"capture_started":False,"device_closed":False}
+        try:
+            result=self.push_to_talk(released,cancelled,ready,diagnostic_metrics=metrics)
+            with self._lock:self._check(generation,cancelled)
+        except VoiceCancelled:raise
+        except (RuntimeError,OSError,ValueError) as exc:
+            with self._lock:self._check(generation,cancelled)
+            # A failed diagnostic must never leave an active/warm voice worker.
+            self.stop()
+            result={"text":"","listen_outcome":"error","error":str(exc)[:240]}
+        ended=time.perf_counter()
+        released_at=metrics.pop("_release_observed_at",None)
+        if released_at is not None:metrics["release_to_result_ms"]=round((ended-released_at)*1000,1)
+        metrics["total_ms"]=round((ended-started)*1000,1)
+        result.update(metrics)
+        result["selfcheck"]=True
+        result["text"]=str(result.get("text",""))[:2000]
+        return result
+
     def recognize(self,cancelled=lambda:False):
         return self.call("recognize",cancelled=cancelled,timeout=25)
     def speak(self,text,cancelled=lambda:False):
@@ -497,6 +533,61 @@ class VoiceBackend:
     def neural_selftest(self,cancelled=lambda:False):
         """Memory-only real engine roundtrip, never native microphone/playback."""
         return self.call("selftest",cancelled=cancelled,timeout=45)
+
+
+def is_selfcheck_request(text):
+    """Only an explicit standalone diagnostic request arms one PTT check."""
+    return isinstance(text,str) and bool(re.fullmatch(r"语音自检[。！.!]?",text.strip()))
+
+
+def voice_device_status():
+    """Read-only device capability report; no microphone stream is opened."""
+    try:return ptt_local.device_status()
+    except (OSError,RuntimeError,ValueError,AttributeError) as exc:
+        return {"device_test":"not_recorded","error":str(exc)[:200]}
+
+
+def format_device_status(result):
+    if result.get("error"):
+        return "语音设备能力查询失败："+str(result["error"])+"。未打开麦克风。"
+    count=result.get("device_count")
+    rates=result.get("query_rates") or []
+    text=("录音设备数量："+str(count) if type(count) is int else "录音设备数量未知")
+    if result.get("default_mapper"):text+="；默认映射器："+str(result["default_mapper"])
+    text+="；格式能力："+(" / ".join(str(x) for x in rates)+" Hz" if rates else "未确认支持目标格式")
+    return text+"。仅能力查询，未打开录音流，不能证明有声音。"
+
+
+def format_selfcheck(result):
+    """Human-readable evidence, deliberately not a command or chat prompt."""
+    outcome=result.get("listen_outcome","unclear")
+    status={"speech":"已转写","silence":"未检测到有效语音","unclear":"未听清",
+            "too_long":"录音过长，未提交识别","error":"自检失败"}.get(outcome,"未完成")
+    lines=["语音自检："+status+"（仅展示结果，不执行命令）"]
+    if result.get("text"):lines.append("转写："+str(result["text"])[:2000])
+    if not result.get("device_opened"):
+        lines.append("设备：未成功打开；如提前松开则属正常。")
+    else:
+        state="已开始录音" if result.get("capture_started") else "未开始录音"
+        state+="，已确认关闭" if result.get("device_closed") else "，未确认关闭"
+        if result.get("device_name"):state+="；"+str(result["device_name"])[:64]
+        if result.get("source_rate"):state+="；"+str(result["source_rate"])+" Hz"
+        lines.append("设备："+state)
+    def measurement(key,label,divisor,unit):
+        value=result.get(key)
+        if type(value) in (int,float) and 0<=value<10**9:
+            lines.append(f"{label}：{value/divisor:.3f} {unit}")
+    measurement("capture_seconds","实际采样时长",1,"秒")
+    measurement("speech_seconds","识别器估计语音长度" if result.get("backend")=="neural" else "提交识别的音频长度",1,"秒")
+    measurement("open_ms","设备打开耗时",1000,"秒")
+    measurement("decode_ms","识别耗时（含本地模型启动）",1000,"秒")
+    measurement("release_to_result_ms","松开至返回耗时",1000,"秒")
+    measurement("total_ms","按住至返回总耗时",1000,"秒")
+    backend=result.get("backend")
+    if backend:lines.append("识别引擎："+("SenseVoice 本地" if backend=="neural" else "Windows 本地备用识别" if backend=="windows" else str(backend)[:40]))
+    if result.get("error"):lines.append("错误："+str(result["error"])[:240])
+    lines.append("音频仅内存处理，未保存录音或上传。")
+    return "\n".join(lines)
 
 
 def has_pcm_activity(samples):
@@ -532,7 +623,7 @@ def normalize_spoken(text):
 
 def decision(result,route):
     """Uncalibrated neural transcripts never auto-run sensitive operations."""
-    if result.get("listen_outcome") in ("too_long","silence","unclear"):
+    if result.get("selfcheck") or result.get("listen_outcome") in ("too_long","silence","unclear","error"):
         return "empty",""
     text=normalize_spoken(result.get("text",""))
     if not text:return "empty",text

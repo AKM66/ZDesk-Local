@@ -811,10 +811,14 @@ class Overlay:
         if self._has_active_task():self.app.finish("已停止。")
         self.hide_tip()
         self.user_hidden=True
+        disarm=getattr(self.app,"disarm_voice_selfcheck",None)
+        if callable(disarm):disarm()
         self.release_voice_hotkey()
         self.set_composer_focus(False)
         self.root.withdraw()
     def escape(self,event=None):
+        disarm=getattr(self.app,"disarm_voice_selfcheck",None)
+        if callable(disarm):disarm()
         if self._has_active_task():self.app.finish("已通过 Esc 停止。")
         elif self.mode!="compact":self.set_mode("compact")
         else:self.hide()
