@@ -5,6 +5,7 @@ from pathlib import Path
 import sys
 import urllib.request
 import ctypes
+import re
 
 BASELINE = "qwen2.5vl:3b"
 # A stable context size keeps Ollama from re-loading when tasks switch from planning to generation.
@@ -40,6 +41,66 @@ def options_for(model, options):
     payload={"model":model,"options":{**options,"num_ctx":CONTEXT_SIZE}}
     if model.startswith(("qwen3.5:","nemotron-3.5-bolt:")):payload["think"]=False
     return payload
+
+def chat_profile(model,question,screen_context=False):
+    """Budget only ordinary chat. Do not use for structured plans or file generation.
+
+    The runtime context remains identical across call types. A lower generation
+    cap is used only for explicitly concise requests or bare social turns, not
+    arbitrary short technical questions. Explicit detailed/reasoning requests
+    retain a larger budget instead of silently clipping their answer.
+    """
+    text=str(question or "").strip()
+    detailed=any(x in text for x in ("详细","完整","深入","原理","举例","代码","步骤","方案","推导","逐步","讲解","长文"))
+    explicit_short=(
+        not any(x in text for x in ("不要简短","不要简洁","不要只","不必简短","不必简洁","无需简短","无需简洁","不要一句话"))
+        and any(x in text for x in ("简短回答","简洁回答","一句话回答","一句话告诉","只说结论","简单回答","简单说","简单介绍"))
+    )
+    social=re.fullmatch(r"(?:你好呀?|您好|嗨|哈喽|早上好|晚上好|晚安|谢谢(?:你)?|多谢|你是谁|你叫什么(?:名字)?|在吗|hello|hi|thanks)[！!。？?\s]*",text,re.I) is not None
+    deep=(model.startswith("qwen3.5:") and not screen_context and
+          (any(x in text for x in ("深度思考","仔细推理","认真分析","详细推理","深度分析"))
+           or (len(text)>100 and any(x in text for x in ("复杂推理","详细方案","逐步分析","完整论证")))))
+    if deep:return {"num_predict":2048,"think":True,"instruction":""}
+    if detailed:
+        return {"num_predict":512 if screen_context else 1024,"think":False,"instruction":""}
+    if explicit_short or (social and not screen_context):
+        return {"num_predict":192 if screen_context else (96 if social else 192),"think":False,
+                "instruction":"本轮仅需简短自然地回答，直接给结论。"}
+    return {"num_predict":256 if screen_context else 768,"think":False,"instruction":""}
+
+def estimated_tokens(text):
+    """Conservative local estimate (not a model tokenizer, no network)."""
+    text=str(text)
+    ascii_count=sum(ord(x)<128 for x in text)
+    return (ascii_count+1)//2+2*(len(text)-ascii_count)
+
+def compact_chat_messages(messages,num_predict):
+    """Keep system and latest user verbatim; discard only oldest prior turns.
+
+    The estimate is intentionally conservative because Ollama can otherwise
+    silently truncate older dialogue. Do not crop the user's current request or
+    images; a single oversized current request remains for the caller to handle.
+    """
+    messages=list(messages)
+    if len(messages)<=2:return messages
+    # Prefix system instructions and current question may never be dropped.
+    first=messages[0] if messages[0].get("role")=="system" else None
+    last=messages[-1]
+    start=1 if first else 0
+    def cost(item):return 12+estimated_tokens(item.get("content",""))
+    available=max(256,CONTEXT_SIZE-int(num_predict)-128)
+    remaining=available-cost(last)-(cost(first) if first else 0)
+    groups=[]
+    for message in messages[start:-1]:
+        if not groups or message.get("role")=="user":groups.append([message])
+        else:groups[-1].append(message)
+    chosen=[]
+    for group in reversed(groups):
+        needed=sum(cost(message) for message in group)
+        if needed>remaining:break
+        chosen[:0]=group
+        remaining-=needed
+    return ([first] if first else [])+chosen+[last]
 
 def installed_models():
     opener=urllib.request.build_opener(urllib.request.ProxyHandler({}))

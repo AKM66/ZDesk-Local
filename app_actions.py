@@ -2,6 +2,7 @@
 import ctypes as c
 from ctypes import wintypes as w
 import os,re,shutil,subprocess
+from urllib.parse import urlsplit
 from pathlib import Path
 import task_local as tasks
 import agent_core
@@ -92,14 +93,35 @@ def same_browser_window(expected,actual):
     a=U.GetAncestor(expected,3);b=U.GetAncestor(actual,3)
     return bool(a and b and a==b)
 
-def browser_input_matches(targets,command):
-    """Only type in the explicitly requested browser control, not a webpage form."""
+def browser_fields(targets,command):
+    """Only the explicitly requested, focused browser chrome control."""
+    result=[]
     for target in targets:
         if target.get("source")!="uia" or not target.get("editable") or not target.get("focused"):continue
         label=(str(target.get("text",""))+" "+str(target.get("automation_id",""))).casefold()
-        if command=="find" and any(x in label for x in ("查找","find","搜索页面","search in page")):return True
-        if command=="navigate" and any(x in label for x in ("地址","address","omnibox","urlbar","url bar")):return True
-    return False
+        if command=="find" and any(x in label for x in ("查找","find","搜索页面","search in page")):result.append(target)
+        if command=="navigate" and any(x in label for x in ("地址","address","omnibox","urlbar","url bar")):result.append(target)
+    return result
+
+def browser_input_matches(targets,command):return len(browser_fields(targets,command))==1
+
+def browser_field_value(targets,command):
+    fields=browser_fields(targets,command)
+    if len(fields)!=1 or not fields[0].get("value_known"):return None
+    return fields[0].get("value","")
+
+def same_url(actual,expected):
+    if not isinstance(actual,str) or not isinstance(expected,str):return False
+    try:
+        wanted=urlsplit(expected)
+        if wanted.scheme not in ("https","http") or not wanted.hostname:return False
+        seen=urlsplit(actual if "://" in actual else wanted.scheme+"://"+actual)
+        if seen.username or seen.password:return False
+        return (seen.scheme,seen.hostname,seen.port,seen.path or "/",seen.query,seen.fragment)==(wanted.scheme,wanted.hostname,wanted.port,wanted.path or "/",wanted.query,wanted.fragment)
+    except (ValueError,TypeError):return False
+
+def browser_tabs(targets):
+    return tuple(sorted({tuple(t["runtime_id"]) for t in targets if t.get("source")=="uia" and t.get("role")=="TabItem" and t.get("runtime_id") and all(type(n) is int for n in t["runtime_id"])}))
 
 def code_request(goal):
     g=tasks.command_text(goal)

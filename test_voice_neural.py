@@ -156,6 +156,72 @@ for raw in sys.stdin:
         fake.OutputStream.assert_called_once()
         self.assertTrue(all(len(c)<=100 for c in worker.speech_chunks("字"*260+"。")))
 
+    def test_endpoint_holds_short_pause_merges_followup_and_refuses_partial(self):
+        from voice_neural_worker import TurnEndpoint,WINDOW,RATE
+        endpoint=TurnEndpoint()
+        self.assertEqual(endpoint.update(False,[RATE//5]),"listening")
+        for _ in range(9):self.assertEqual(endpoint.update(False),"listening")
+        for _ in range(25):self.assertEqual(endpoint.update(True),"listening")
+        self.assertEqual(endpoint.update(False,[RATE]),"listening")
+        for _ in range(12):self.assertEqual(endpoint.update(False),"listening")
+        self.assertEqual(endpoint.update(False),"listening")
+        self.assertEqual(endpoint.update(False),"speech")
+        self.assertEqual(endpoint.speech_samples,RATE+RATE//5)
+        endpoint=TurnEndpoint();endpoint.elapsed=endpoint.TURN_SAMPLES-WINDOW
+        endpoint.last_segment_at=0
+        self.assertEqual(endpoint.update(True),"too_long")
+        endpoint=TurnEndpoint();endpoint.elapsed=endpoint.WAIT_SAMPLES-WINDOW
+        self.assertEqual(endpoint.update(False),"silence")
+
+    def test_no_partial_or_empty_transcript_becomes_action(self):
+        for status in ("too_long","silence","unclear"):
+            self.assertEqual(voice.decision({**self.result("打开记事本"),"listen_outcome":status},
+                                            tasks.route_intent),("empty",""))
+
+    def test_short_unreliable_language_guess_is_reviewed(self):
+        for text in ("How。","口。"):
+            result={**self.result(text),"speech_seconds":.51}
+            self.assertEqual(voice.decision(result,tasks.route_intent)[0],"review")
+        result={**self.result("好"),"speech_seconds":.51}
+        self.assertEqual(voice.decision(result,tasks.route_intent)[0],"submit")
+
+    def test_cooldown_and_retired_worker_release_gate(self):
+        backend=voice.VoiceBackend()
+        backend._audio_tail_seconds=.06
+        ticket={"done":threading.Event(),"audio":True,"exited":False}
+        backend._retired.append(ticket)
+        calls=[];errors=[]
+        try:
+            def resume():
+                try:backend.recognize()
+                except Exception as exc:errors.append(exc)
+            with patch("voice_local.neural_helper_command",return_value=None),                  patch.object(backend,"_run",side_effect=lambda *a:(calls.append(time.monotonic()) or {"ok":True})):
+                thread=threading.Thread(target=resume,daemon=True);thread.start()
+                time.sleep(.12);self.assertFalse(calls)
+                released=time.monotonic();ticket["exited"]=True;ticket["done"].set()
+                thread.join(timeout=3)
+                self.assertFalse(thread.is_alive());self.assertFalse(errors)
+                self.assertEqual(len(calls),1)
+                self.assertGreaterEqual(calls[0]-released,backend._audio_tail_seconds-.005)
+                backend._listen_after=time.monotonic()+.08
+                start=time.monotonic();backend.recognize()
+                self.assertGreaterEqual(calls[-1]-start,.07)
+            bad={"done":threading.Event(),"audio":True,"exited":False};bad["done"].set()
+            backend._retired.append(bad)
+            with patch.object(backend,"_run") as spawn:
+                with self.assertRaisesRegex(RuntimeError,"未确认退出"):backend.recognize()
+                spawn.assert_not_called()
+        finally:backend.dispose()
+
+    def test_failed_neural_speak_does_not_replay_on_native_engine(self):
+        backend=voice.VoiceBackend()
+        try:
+            with patch("voice_local.neural_helper_command",return_value=["worker"]),                  patch.object(backend,"_run_neural",side_effect=RuntimeError("partial output")) as neural,                  patch.object(backend,"_run") as native:
+                with self.assertRaises(RuntimeError):backend.speak("你好")
+                neural.assert_called_once();native.assert_not_called()
+                self.assertGreater(backend._listen_after,time.monotonic())
+        finally:backend.dispose()
+
     def test_missing_or_stale_marker_disables_neural(self):
         with tempfile.TemporaryDirectory() as d:
             root=Path(d)

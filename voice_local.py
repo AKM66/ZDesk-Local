@@ -127,7 +127,7 @@ def _terminate_worker_handle(handle):
 
 
 def _close_worker_handle(handle):
-    if handle is None:return
+    if handle is None:return True
     import ctypes
     from ctypes import wintypes as wt
     k=ctypes.WinDLL("kernel32",use_last_error=True)
@@ -135,8 +135,8 @@ def _close_worker_handle(handle):
     k.WaitForSingleObject.restype=wt.DWORD
     k.CloseHandle.argtypes=(wt.HANDLE,)
     k.CloseHandle.restype=wt.BOOL
-    k.WaitForSingleObject(handle,3000)
-    k.CloseHandle(handle)
+    try:return k.WaitForSingleObject(handle,3000)==0
+    finally:k.CloseHandle(handle)
 
 
 class VoiceBackend:
@@ -156,6 +156,10 @@ class VoiceBackend:
         self._idle_seconds=max(.05,float(idle_seconds))
         self._idle_timer=None
         self._request_id=0
+        self._retired=[]
+        self._retirement_failed=False
+        self._listen_after=0.0
+        self._audio_tail_seconds=.45
 
     @property
     def neural_pid(self):
@@ -178,24 +182,50 @@ class VoiceBackend:
             except queue.Full:pass
 
     @staticmethod
-    def _reap(p,reader,handle):
+    def _reap(p,reader,handle,ticket):
+        exited=False
         try:
             try:p.wait(timeout=3)
             except subprocess.TimeoutExpired:
                 try:p.kill();p.wait(timeout=2)
                 except (OSError,subprocess.TimeoutExpired):pass
+            exited=p.poll() is not None
             if reader is not None:reader.join(timeout=1)
         except (OSError,AttributeError,RuntimeError):
             pass
         finally:
             if handle is not None:
-                try:_close_worker_handle(handle)
-                except OSError:pass
-            # Worker no longer owns audio. Close every pipe, even on failure.
+                try:exited=_close_worker_handle(handle) and exited
+                except OSError:exited=False
+            # Only report completion after both the launcher and actual
+            # interpreter are dead. This prevents capture while output is
+            # still active in a Windows venv redirector's child.
+            ticket["exited"]=exited
+            ticket["done"].set()
             for pipe in (p.stdin,p.stdout,p.stderr):
                 if pipe is not None:
                     try:pipe.close()
                     except (OSError,ValueError):pass
+
+    def _wait_audio_release(self,kind,generation,cancelled):
+        deadline=time.monotonic()+7
+        while True:
+            with self._lock:
+                self._check(generation,cancelled)
+                while self._retired and self._retired[0]["done"].is_set():
+                    ticket=self._retired.pop(0)
+                    if not ticket.get("exited"):self._retirement_failed=True
+                    # The output tail may persist after the process is gone.
+                    if ticket.get("audio"):
+                        self._listen_after=max(self._listen_after,time.monotonic()+self._audio_tail_seconds)
+                if self._retirement_failed:
+                    raise RuntimeError("上次语音工作进程未确认退出，已停止重新打开音频设备")
+                pending=bool(self._retired)
+                tail=max(0,self._listen_after-time.monotonic()) if kind=="recognize" else 0
+            if not pending and tail<=0:return
+            if time.monotonic()>=deadline:
+                raise RuntimeError("等待上次语音释放设备超时，未重新打开音频")
+            time.sleep(min(.04,tail) if not pending and tail else .04)
 
     def _clear_idle_locked(self):
         if self._idle_timer is not None:
@@ -218,7 +248,11 @@ class VoiceBackend:
         if p.poll() is None:
             try:p.kill()
             except OSError:pass
-        threading.Thread(target=self._reap,args=(p,reader,handle),daemon=True).start()
+        # A ready-but-idle model owns no audio; an active turn may have
+        # started playback. Conservatively extend the re-listen guard.
+        ticket={"done":threading.Event(),"audio":True,"exited":False}
+        self._retired.append(ticket)
+        threading.Thread(target=self._reap,args=(p,reader,handle,ticket),daemon=True).start()
 
     def _schedule_idle_locked(self,p):
         self._clear_idle_locked()
@@ -367,6 +401,7 @@ class VoiceBackend:
             with self._lock:self._check(generation,cancelled)
         try:
             with self._lock:self._check(generation,cancelled)
+            self._wait_audio_release(kind,generation,cancelled)
             command=neural_helper_command() if kind not in self._failed_neural else None
             if command:
                 try:
@@ -383,12 +418,20 @@ class VoiceBackend:
                     with self._lock:
                         self._check(generation,cancelled)
                         self._failed_neural.add(kind)
-                    if kind=="selftest":raise
+                    if kind in ("selftest","speak"):
+                        # Playback may already have started. Never replay a
+                        # partial sentence automatically on another engine.
+                        raise
+                    self._wait_audio_release(kind,generation,cancelled)
             if kind=="selftest":raise RuntimeError("已验证的神经语音未就绪")
             result=self._run(helper_command(),kind,text,timeout,generation,cancelled)
             result["backend"]="windows"
             return result
-        finally:self._serial.release()
+        finally:
+            if kind=="speak":
+                with self._lock:
+                    self._listen_after=max(self._listen_after,time.monotonic()+self._audio_tail_seconds)
+            self._serial.release()
 
     def recognize(self,cancelled=lambda:False):
         return self.call("recognize",cancelled=cancelled,timeout=25)
@@ -420,11 +463,21 @@ def normalize_spoken(text):
 
 def decision(result,route):
     """Uncalibrated neural transcripts never auto-run sensitive operations."""
+    if result.get("listen_outcome") in ("too_long","silence","unclear"):
+        return "empty",""
     text=normalize_spoken(result.get("text",""))
     if not text:return "empty",text
     stop=text in ("停止语音","关闭语音模式","退出语音模式","停止任务")
     if result.get("grammar")=="neural" or result.get("backend")=="neural":
         if stop:return "stop",text
+        # A single syllable can be assigned the wrong language by the
+        # multilingual ASR. Keep natural Chinese interjections, but don't
+        # feed an ambiguous isolated glyph/Latin token into chat unnoticed.
+        try:seconds=float(result.get("speech_seconds",0.0))
+        except (ValueError,TypeError):seconds=0
+        if 0<seconds<1 and (re.fullmatch(r"[a-zA-Z]+",text) or (
+                len(text)==1 and text not in "好嗯行对是喂不否哦")):
+            return "review",text
         intent=route(text)
         if intent=="action":
             # Very narrow set of reversible, no-data/no-network actions.

@@ -11,7 +11,7 @@ import sys
 import time
 
 EXTENDED_ACTIONS = frozenset({"move", "click", "double_click", "right_click", "drag",
-                              "scroll", "key_tap", "key_hold"})
+                              "scroll", "key_tap", "key_hold", "type"})
 KEYS = {"tab": 9, "enter": 13, "return": 13, "esc": 27, "escape": 27, "space": 32,
         "backspace": 8, "pageup": 33, "pagedown": 34, "end": 35, "home": 36,
         "left": 37, "up": 38, "right": 39, "down": 40, "insert": 45, "delete": 46,
@@ -30,6 +30,17 @@ MODIFIERS = frozenset({"ctrl", "shift", "alt", "win"})
 HOLD_KEYS = frozenset({"left", "right", "up", "down", "pageup", "pagedown", "space",
                        *"abcdefghijklmnopqrstuvwxyz0123456789"})
 DOUBLE_CLICK_MS = 90
+# This allowlist is used ONLY for a separately validated browser navigation
+# request. It is never accepted as generic model-generated key_tap.
+BROWSER_SHORTCUTS = {
+    "new_tab": ("ctrl", "t"), "next_tab": ("ctrl", "tab"),
+    "previous_tab": ("ctrl", "shift", "tab"),
+    "back": ("alt", "left"), "forward": ("alt", "right"),
+    "refresh": ("ctrl", "r"), "page_down": ("pagedown",),
+    "page_up": ("pageup",), "focus_find": ("ctrl", "f"),
+    "focus_address": ("ctrl", "l"), "submit_address": ("enter",),
+}
+
 
 
 class InputStopped(RuntimeError):
@@ -119,6 +130,12 @@ class WindowsDriver:
     def key_up(self, vk):
         self._key(vk, True)
 
+    def unicode_unit(self, unit, up=False):
+        event = INPUT()
+        event.type = 1
+        event.u.ki = KEYBDINPUT(0, unit, 0x0004 | (0x0002 if up else 0), 0, 0)
+        self._send(event)
+
 
 def _integer(value, label, lo, hi):
     if type(value) is not int or not lo <= value <= hi:
@@ -182,6 +199,16 @@ def validate(action, size):
         out["codes"] = _keys(action, kind == "key_hold")
         if kind == "key_hold":
             out["duration_ms"] = _integer(action.get("duration_ms"), "key hold duration", 50, 1000)
+    elif kind == "type":
+        value = action.get("text")
+        if not isinstance(value, str) or not value or len(value) > 1000:
+            raise ValueError("invalid text")
+        if any(ord(c) < 32 and c not in "\r\n\t" for c in value):
+            raise ValueError("unsupported control character")
+        # Preserve CRLF semantics and reject lone surrogates before dispatch.
+        value = value.replace("\r\n", "\n").replace("\r", "\n")
+        value.encode("utf-16-le")
+        out["text"] = value
     return out
 
 
@@ -193,6 +220,51 @@ def perform(action, size, guard, point_guard, *, driver=None, sleep=time.sleep):
     The caller must independently verify post-action GUI state.
     """
     a = validate(action, size)
+    return _perform_validated(a, guard, point_guard, driver=driver, sleep=sleep)
+
+
+def perform_browser_key(command, guard, *, driver=None, sleep=time.sleep):
+    """Dispatch only a typed browser navigation command under a verified guard."""
+    if not isinstance(command,str) or command not in BROWSER_SHORTCUTS:
+        raise ValueError("unsupported browser navigation shortcut")
+    codes=tuple(KEYS[k] for k in BROWSER_SHORTCUTS[command])
+    return _perform_validated({"action":"key_tap","codes":codes},
+                              guard, lambda x,y:False, driver=driver, sleep=sleep)
+
+
+def request_foreground(hwnd, *, is_same_target, get_foreground,
+                       request, allowed_previous, stopped=lambda:False,
+                       timeout=1.2, clock=time.monotonic, sleep=time.sleep):
+    """Request ordinary Windows foreground once and observe its result.
+
+    This never presses Alt, attaches threads, restores unrelated windows,
+    or forcefully takes focus. A new unrelated foreground or invalid target
+    causes immediate stop. The caller must still verify focus on every action.
+    """
+    if not 0 < timeout <= 3:
+        raise ValueError("invalid focus timeout")
+    allowed=set(allowed_previous)
+    allowed.update((None,0))
+    def check():
+        if stopped() or not is_same_target():
+            raise InputStopped("target identity changed or stop requested")
+        current=get_foreground()
+        if current==hwnd:return True
+        if current not in allowed:
+            raise InputStopped("another foreground window is active; switch to the intended target and retry")
+        return False
+    if check():return True
+    request(hwnd) # a single ordinary SetForegroundWindow request
+    deadline=clock()+timeout
+    while True:
+        if check():return True
+        remaining=deadline-clock()
+        if remaining<=0:
+            raise InputStopped("target did not receive actual foreground; click the target and retry")
+        sleep(min(.04,remaining))
+
+
+def _perform_validated(a, guard, point_guard, *, driver=None, sleep=time.sleep):
     if not callable(guard) or not callable(point_guard):
         raise ValueError("verified focus and point guards are required")
     if driver is None:
@@ -299,6 +371,38 @@ def perform(action, size, guard, point_guard, *, driver=None, sleep=time.sleep):
                 idle_input()
                 check(point, actual=True)
                 driver.wheel(a["amount"])
+    elif kind == "type":
+        # No clipboard writes and no unguarded whole-text injection. Each
+        # character/unit is checked, including before/after key-down; stop
+        # never replays text which might already have been entered.
+        for char in a["text"]:
+            idle_input()
+            if char in "\n\t":
+                vk = 13 if char == "\n" else 9
+                if driver.is_key_down(vk):
+                    raise InputStopped("requested key is already held")
+                pressed = []
+                try:
+                    check()
+                    driver.key_down(vk)
+                    pressed.append(vk)
+                    check()
+                finally:
+                    release(keys=pressed)
+                continue
+            encoded = char.encode("utf-16-le")
+            for i in range(0, len(encoded), 2):
+                unit = int.from_bytes(encoded[i:i+2], "little")
+                check()
+                pressed = False
+                try:
+                    driver.unicode_unit(unit)
+                    pressed = True
+                    check()
+                finally:
+                    if pressed:
+                        driver.unicode_unit(unit, True)
+            check()
     else:
         codes = a["codes"]
         pressed = []

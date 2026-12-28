@@ -44,6 +44,9 @@ class FakeDriver:
         self.down.discard(vk)
         self.event(("key_up", vk))
 
+    def unicode_unit(self, unit, up=False):
+        self.event(("unicode_up" if up else "unicode_down", unit))
+
 
 class InputControlsTests(unittest.TestCase):
     def setUp(self):
@@ -208,6 +211,64 @@ class InputControlsTests(unittest.TestCase):
         with self.assertRaises(controls.InputStopped):
             self.run_action({"action": "click", "x": 100, "y": 90})
         self.assertEqual(self.driver.events, [])
+
+    def test_type_unicode_with_surrogate_and_linebreak(self):
+        self.run_action({"action": "type", "text": "A\u4e2d\U0001f600\r\n"})
+        self.assertEqual(self.driver.events, [
+            ("unicode_down",ord("A")),("unicode_up",ord("A")),
+            ("unicode_down",0x4e2d),("unicode_up",0x4e2d),
+            ("unicode_down",0xd83d),("unicode_up",0xd83d),
+            ("unicode_down",0xde00),("unicode_up",0xde00),
+            ("key_down",13),("key_up",13)])
+    def test_type_stops_on_focus_loss_and_releases(self):
+        self.driver.on_event=lambda e:setattr(self,"active",False) if e[0]=="unicode_down" else None
+        with self.assertRaises(controls.InputStopped):
+            self.run_action({"action":"type","text":"ABC"})
+        self.assertEqual(self.driver.events,[("unicode_down",65),("unicode_up",65)])
+    def test_type_rejects_physical_modifier_and_bad_text(self):
+        for value in ("", "\x00", "\ud800", "x"*1001):
+            with self.subTest(value=repr(value)),self.assertRaises(ValueError):
+                self.run_action({"action":"type","text":value})
+        self.driver.down.add(17)
+        with self.assertRaises(controls.InputStopped):
+            self.run_action({"action":"type","text":"abc"})
+        self.assertEqual(self.driver.events,[])
+
+    def test_browser_shortcut_requires_exact_command_and_guard(self):
+        controls.perform_browser_key("previous_tab",lambda:True,
+                                     driver=self.driver,sleep=self.sleep_calls.append)
+        self.assertEqual(self.driver.events,[("key_down",17),("key_down",16),("key_down",9),
+                                             ("key_up",9),("key_up",16),("key_up",17)])
+        self.driver.events.clear()
+        with self.assertRaises(ValueError):controls.perform_browser_key("alt_f4",lambda:True,driver=self.driver)
+        with self.assertRaises(controls.InputStopped):controls.perform_browser_key("new_tab",lambda:False,driver=self.driver)
+        self.assertEqual(self.driver.events,[])
+    def test_foreground_request_once_waits_and_never_steals_from_other_window(self):
+        state={"now":0.0,"window":7};requests=[]
+        def sleep(dt):
+            state["now"]+=dt
+            if state["now"]>=.12:state["window"]=11
+        controls.request_foreground(11,is_same_target=lambda:True,
+            get_foreground=lambda:state["window"],request=requests.append,allowed_previous={7},
+            clock=lambda:state["now"],sleep=sleep)
+        self.assertEqual(requests,[11])
+        state["window"]=99;requests.clear()
+        with self.assertRaises(controls.InputStopped):
+            controls.request_foreground(11,is_same_target=lambda:True,
+                get_foreground=lambda:state["window"],request=requests.append,allowed_previous={7},
+                clock=lambda:state["now"],sleep=sleep)
+        self.assertEqual(requests,[])
+    def test_foreground_request_stops_if_identity_changes_or_no_focus(self):
+        state={"now":0.0,"valid":True}
+        def sleep(dt):state["now"]+=dt
+        with self.assertRaises(controls.InputStopped):
+            controls.request_foreground(99,is_same_target=lambda:state["valid"],
+                get_foreground=lambda:1,request=lambda h:None,allowed_previous={1},
+                timeout=.12,clock=lambda:state["now"],sleep=sleep)
+        state["valid"]=False
+        with self.assertRaises(controls.InputStopped):
+            controls.request_foreground(99,is_same_target=lambda:state["valid"],
+                get_foreground=lambda:99,request=lambda h:None,allowed_previous={1})
 
     def test_native_input_layout_windows(self):
         import os

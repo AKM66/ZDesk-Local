@@ -54,8 +54,8 @@ def vad_model(root):
     config=so.VadModelConfig(
         silero_vad=so.SileroVadModelConfig(
             model=str(root/"silero_vad.onnx"),threshold=.5,
-            min_silence_duration=.55,min_speech_duration=.25,
-            window_size=WINDOW,max_speech_duration=12),
+            min_silence_duration=.55,min_speech_duration=.16,
+            window_size=WINDOW,max_speech_duration=18),
         sample_rate=RATE,num_threads=1,provider="cpu",debug=False)
     return so.VoiceActivityDetector(config,buffer_size_in_seconds=25)
 
@@ -104,7 +104,7 @@ def resample(samples,source_rate,target_rate=RATE,output_count=None):
 def transcribe(model,samples):
     import numpy as np
     samples=np.asarray(samples,dtype=np.float32).reshape(-1)
-    if len(samples)<RATE//5 or not np.all(np.isfinite(samples)):
+    if len(samples)<RATE*12//100 or not np.all(np.isfinite(samples)):
         return ""
     stream=model.create_stream()
     stream.accept_waveform(RATE,samples)
@@ -112,9 +112,64 @@ def transcribe(model,samples):
     return str(stream.result.text).strip()
 
 
+# The VAD itself finalizes a segment after .55s silence. Give another
+# .42s for a natural intra-sentence pause, without unbounded listening.
+# Hard caps fail closed rather than submitting a truncated command.
+class TurnEndpoint:
+    WAIT_SAMPLES=10*RATE
+    TURN_SAMPLES=17*RATE
+    SPEECH_SAMPLES=14*RATE
+    CONTINUE_SAMPLES=round(.42*RATE)
+    def __init__(self):
+        self.elapsed=0
+        self.last_segment_at=None
+        self.speech_samples=0
+    def update(self,speech_detected,segment_lengths=()):
+        self.elapsed+=WINDOW
+        if segment_lengths:
+            self.last_segment_at=self.elapsed
+            self.speech_samples+=sum(segment_lengths)
+        if self.elapsed>=self.TURN_SAMPLES or self.speech_samples>=self.SPEECH_SAMPLES:
+            return "too_long" if speech_detected or self.last_segment_at is not None else "silence"
+        if (self.last_segment_at is not None and not speech_detected
+                and self.elapsed-self.last_segment_at>=self.CONTINUE_SAMPLES):
+            return "speech"
+        if self.last_segment_at is None and not speech_detected and self.elapsed>=self.WAIT_SAMPLES:
+            return "silence"
+        return "listening"
+
+
+def collect_turn(vad,blocks):
+    """Same endpoint used for real capture and deterministic memory tests."""
+    import numpy as np
+    endpoint=TurnEndpoint()
+    segments=[]
+    status="listening"
+    for block in blocks:
+        vad.accept_waveform(block)
+        lengths=[]
+        speech_detected=bool(vad.is_speech_detected())
+        while not vad.empty():
+            segment=np.asarray(vad.front.samples,dtype=np.float32).copy()
+            vad.pop()
+            if len(segment):
+                lengths.append(len(segment));segments.append(segment)
+        status=endpoint.update(speech_detected,lengths)
+        if status!="listening":break
+    if status!="speech":
+        return status if status!="listening" else "too_long",None,len(segments)
+    if not segments:return "unclear",None,0
+    # Recover a single complete utterance from short VAD segments. Insert a
+    # little silence between them so ASR doesn't fuse the words across cuts.
+    pieces=[]
+    for segment in segments:
+        if pieces:pieces.append(np.zeros(RATE//6,dtype=np.float32))
+        pieces.append(segment)
+    return "speech",np.concatenate(pieces),len(segments)
+
+
 def capture_once(root,runtime=None):
     import sounddevice as sd
-    import numpy as np
     runtime=runtime or Runtime(root)
     vad=runtime.vad()  # Be ready before the microphone starts.
     recognizer=runtime.asr()
@@ -126,25 +181,19 @@ def capture_once(root,runtime=None):
             device_rate=int(sd.query_devices(kind="input")["default_samplerate"])
             sd.check_input_settings(channels=1,dtype="float32",samplerate=device_rate)
         count=max(1,round(WINDOW*device_rate/RATE))
-        audio=None
         with sd.InputStream(samplerate=device_rate,channels=1,dtype="float32",blocksize=count) as stream:
-            start=time.monotonic()
-            # Stop on the first VAD speech segment or a bounded timeout.
-            while time.monotonic()-start<17:
-                block,overflow=stream.read(count)
-                if overflow:
-                    raise RuntimeError("microphone audio overflow")
-                vad.accept_waveform(resample(block,device_rate,output_count=WINDOW))
-                if not vad.empty():
-                    audio=np.asarray(vad.front.samples,dtype=np.float32).copy()
-                    vad.pop()
-                    break
-                if time.monotonic()-start>12 and not vad.is_speech_detected():
-                    return ""
-            # If time ran out mid-utterance, don't return a partial command.
-        return "" if audio is None else transcribe(recognizer,audio)
+            def blocks():
+                start=time.monotonic()
+                while time.monotonic()-start<18:
+                    block,overflow=stream.read(count)
+                    if overflow:raise RuntimeError("microphone audio overflow")
+                    yield resample(block,device_rate,output_count=WINDOW)
+            status,audio,segments=collect_turn(vad,blocks())
+        # No microphone stays open during decoding or output, even on error.
+        text=transcribe(recognizer,audio) if audio is not None else ""
+        return {"text":text,"listen_outcome":("unclear" if status=="speech" and not text else status),
+                "speech_segments":segments,"speech_seconds":round(len(audio)/RATE,3) if audio is not None else 0.0}
     finally:
-        # Drop all VAD buffers before the next turn, including an exception.
         runtime.reset_audio()
 
 
@@ -247,7 +296,7 @@ def dispatch(runtime,request):
             out["id"]=request_id
         kind=request.get("kind")
         if kind=="recognize":
-            out.update(text=capture_once(runtime.root,runtime),confidence=None,grammar="neural")
+            out.update(capture_once(runtime.root,runtime),confidence=None,grammar="neural")
         elif kind=="speak":
             speak(runtime.root,request.get("text",""),runtime)
         elif kind=="probe":
