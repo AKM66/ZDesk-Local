@@ -144,6 +144,11 @@ def _compile_parts(goal,parts,model_clauses=()):
 # The model cannot drop a prohibition, parameter, hidden action, quoted value,
 # or any part of a path. Words such as "也" alone are not a valid action.
 _JOIN=re.compile(r"(?:首先|先|然后|接着|随后|之后|最后|接下来|再来|再|并且|并|同时|以及|另外|帮我|请你|请|[，,；;。\s])+")
+_PROPOSED_PREFIX=re.compile(r"^(?:(?:首先|先|然后|接着|随后|之后|最后|接下来|再来|再|并且|并|同时|以及|另外|帮我|请你|请|[，,；;。\s]))+(?=读取|查看|读一下|列出|计算|算一下|统计|数一数|本地总结|总结|概括|汇总|对比|比较|整理|提炼|分析|提取|保存|输出|写入|另存为|把|将)")
+def _strip_proposed_connectives(commands):
+    if not isinstance(commands,list):return commands
+    return [_PROPOSED_PREFIX.sub("",v.strip()) if isinstance(v,str) else v for v in commands]
+
 def model_candidate(goal):
     if not isinstance(goal,str) or len(goal)>2000 or compile_request(goal):return False
     source=_PREFIX.sub("",tasks.command_text(goal))
@@ -177,7 +182,7 @@ def model_plan(goal,choose,progress=lambda _:None,cancelled=lambda:False):
     if not model_candidate(goal):return None
     source=_PREFIX.sub("",tasks.command_text(goal))
     prompt=("任务原文："+source+"\n将它逐字切成2到8个连续的、原文已明确给出的命令。每条必须保留动作词，例如原文“计算 25乘36”必须原样输出“计算 25乘36”，不能变成“25 乘 36”或“25*36”。"
-            "只能删除连接词（例如首先、然后、再、最后）及分隔标点；"
+            "只能删除连接词（例如首先、然后、另外帮我、再、最后）及分隔标点；"
             "不得改写命令、补充路径、数值、动作、条件，不省略原文任一步。"
             "支持读取用户已指定本地文件、列目录、安全四则运算、统计、汇总已有资料、保存到明确绝对路径。"
             '如不能完整拆出，不猜测，返回空数组。只输出 JSON 对象 {"commands":[...]}。')
@@ -191,7 +196,7 @@ def model_plan(goal,choose,progress=lambda _:None,cancelled=lambda:False):
             if not isinstance(raw,str) or len(raw)>5000:raise ValueError("invalid")
             obj=json.loads(raw.strip())
             if not isinstance(obj,dict) or set(obj)!={"commands"}:raise ValueError("invalid")
-            plan=validate_model_plan(goal,obj["commands"])
+            plan=validate_model_plan(goal,_strip_proposed_connectives(obj["commands"]))
             if plan is not None:return plan
         except (ValueError,TypeError,RuntimeError,TimeoutError,OSError):pass
         if not attempt:progress("本地模型拆分未通过完整原文验证，修正一次")

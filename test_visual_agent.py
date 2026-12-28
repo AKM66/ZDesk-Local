@@ -32,8 +32,8 @@ class VisualTask(unittest.TestCase):
         for t,manual in [(safe,False),(risk,True),(unknown,True)]:
             result=v.action_policy({"action":"click","target":t["id"],"reason":"navigation"},[t],box,"complete daily")
             self.assertEqual(bool(result.get("manual_only")),manual)
-        a=v.action_policy({"action":"click","target":"","x":500,"y":500},[],box,"complete daily",True)
-        self.assertTrue(a["manual_only"])
+        with self.assertRaisesRegex(ValueError,"实际目标区域"):
+            v.action_policy({"action":"click","target":"","x":500,"y":500},[],box,"complete daily",True)
         self.assertTrue(v.action_policy({"action":"key","keys":["enter"]},[],box,"complete daily")["manual_only"])
     def test_no_action_replay_and_save_after_verified_only(self):
         with tempfile.TemporaryDirectory() as d:

@@ -1,6 +1,6 @@
 """Bounded, dependency-free OOXML/CSV operations. Never run macros or formulas."""
 import file_permissions as permissions
-import csv,io,json,math,re,zipfile
+import csv,io,json,math,re,zipfile,os,hashlib
 from pathlib import Path
 import xml.etree.ElementTree as ET
 from xml.sax.saxutils import escape
@@ -181,11 +181,17 @@ def write_new(path,data,cancelled=lambda:False):
     approved=permissions.require(p,"create")
     p=Path(approved.resolved)
     if cancelled():return None
-    with p.open("xb") as f:f.write(payload)
+    with p.open("xb") as f:
+        f.write(payload);f.flush()
+        created=os.fstat(f.fileno())
     if p.read_bytes()!=payload:raise RuntimeError("文件已创建，但字节校验不匹配")
     actual=read_data(p)
     if ext in {".docx",".txt",".md"} and actual["text"]!=text:raise RuntimeError("文档已创建，但内容回读不匹配")
     if ext==".xlsx":
         expected=[["" if x is None else str(int(x)) if type(x)==bool else str(x) for x in row] for row in rows]
         if actual["sheets"][0]["rows"]!=expected:raise RuntimeError("表格已创建，但单元格回读不匹配")
-    return {"path":str(p),"bytes":len(payload),"verified":True}
+    final=p.stat()
+    if (created.st_dev,created.st_ino)!=(final.st_dev,final.st_ino) or final.st_size!=len(payload):
+        raise RuntimeError("文件在创建与回读之间被替换，未确认")
+    return {"path":str(p),"bytes":len(payload),"verified":True,
+            "sha256":hashlib.sha256(payload).hexdigest(),"identity":(int(created.st_dev),int(created.st_ino))}

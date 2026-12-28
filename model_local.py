@@ -42,6 +42,10 @@ def options_for(model, options):
     if model.startswith(("qwen3.5:","nemotron-3.5-bolt:")):payload["think"]=False
     return payload
 
+def bare_social_turn(text):
+    """Only a complete standalone social/identity utterance, never a prefix."""
+    return re.fullmatch(r"(?:你好呀?|您好|嗨|哈喽|早上好|晚上好|晚安|谢谢(?:你)?|多谢|你是谁|你叫什么(?:名字)?|在吗|hello|hi|thanks)[！!。？?\s]*",str(text or "").strip(),re.I) is not None
+
 def chat_profile(model,question,screen_context=False):
     """Budget only ordinary chat. Do not use for structured plans or file generation.
 
@@ -56,7 +60,7 @@ def chat_profile(model,question,screen_context=False):
         not any(x in text for x in ("不要简短","不要简洁","不要只","不必简短","不必简洁","无需简短","无需简洁","不要一句话"))
         and any(x in text for x in ("简短回答","简洁回答","一句话回答","一句话告诉","只说结论","简单回答","简单说","简单介绍"))
     )
-    social=re.fullmatch(r"(?:你好呀?|您好|嗨|哈喽|早上好|晚上好|晚安|谢谢(?:你)?|多谢|你是谁|你叫什么(?:名字)?|在吗|hello|hi|thanks)[！!。？?\s]*",text,re.I) is not None
+    social=bare_social_turn(text)
     deep=(model.startswith("qwen3.5:") and not screen_context and
           (any(x in text for x in ("深度思考","仔细推理","认真分析","详细推理","深度分析"))
            or (len(text)>100 and any(x in text for x in ("复杂推理","详细方案","逐步分析","完整论证")))))
@@ -74,12 +78,15 @@ def estimated_tokens(text):
     ascii_count=sum(ord(x)<128 for x in text)
     return (ascii_count+1)//2+2*(len(text)-ascii_count)
 
-def compact_chat_messages(messages,num_predict):
+def compact_chat_messages(messages,num_predict,*,social_fast=True):
     """Keep system and latest user verbatim; discard only oldest prior turns.
 
     The estimate is intentionally conservative because Ollama can otherwise
     silently truncate older dialogue. Do not crop the user's current request or
     images; a single oversized current request remains for the caller to handle.
+    Only a bare social/identity utterance uses one recent complete dialogue turn;
+    its system instructions, saved preferences and latest question stay intact.
+    The optional legacy switch is for like-for-like local benchmarking.
     """
     messages=list(messages)
     if len(messages)<=2:return messages
@@ -94,6 +101,12 @@ def compact_chat_messages(messages,num_predict):
     for message in messages[start:-1]:
         if not groups or message.get("role")=="user":groups.append([message])
         else:groups[-1].append(message)
+    # chat_profile allocates 96 tokens specifically to standalone social
+    # turns. Re-check the entire latest user message and absence of images;
+    # explicit short technical queries or screen messages never take this path.
+    if (social_fast and num_predict==96 and last.get("role")=="user"
+        and not last.get("images") and bare_social_turn(last.get("content",""))):
+        groups=groups[-1:]
     chosen=[]
     for group in reversed(groups):
         needed=sum(cost(message) for message in group)

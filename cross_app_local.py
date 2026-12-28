@@ -6,7 +6,7 @@ or remote AI, arbitrary commands, guessed paths, or blind write retries.
 """
 from dataclasses import dataclass
 from pathlib import Path
-import re,json
+import re,json,os,stat,time,hashlib,hmac,secrets,threading
 import compose_local
 import compound_local as compound
 import task_local as tasks
@@ -40,7 +40,145 @@ class Plan:
     steps:tuple
 
 Step=compound.Step
-Result=compound.Result
+
+# A resume receipt never stores document contents, an AI result, a grant,
+# credentials, or executable code. It exists only in this running process.
+# The HMAC and one-use registry prevent stale/replayed or altered receipts.
+_RESUME_KEY=secrets.token_bytes(32)
+_RESUME_LOCK=threading.Lock()
+_RESUME_LIVE={}
+_RESUME_SECONDS=30*60
+_MAX_RESUME_ATTEMPTS=3
+_MAX_ARTIFACT_BYTES=2*1024*1024
+
+@dataclass(frozen=True)
+class ArtifactProof:
+    path:str
+    dev:int
+    ino:int
+    size:int
+    mtime:int
+    ctime:int
+    digest:str
+
+@dataclass(frozen=True)
+class ResumeToken:
+    plan:Plan
+    artifact:ArtifactProof
+    pending:tuple
+    trace:tuple
+    shown:tuple
+    started:float
+    attempts:int
+    nonce:str
+    signature:str
+
+@dataclass(frozen=True)
+class Result(compound.Result):
+    checkpoint:ResumeToken|None=None
+
+def is_resume_request(text):
+    """Explicit follow-up only; not the generic in-flight visual pause button."""
+    if not isinstance(text,str):return False
+    value=tasks.command_text(text)
+    return bool(re.fullmatch(r"(?:继续|接着完成|恢复|重试)(?:一下)?(?:(?:刚才|上次|上一个|之前)(?:的)?)(?:尚未完成|没完成|未完成|失败|未核验)?(?:的)?(?:跨应用任务|任务|流程|窗口展示|展示|步骤)|(?:继续|重试)(?:未完成|未核验)的(?:窗口展示|展示步骤)",value))
+
+def _normal_path(path):
+    return Path(path).absolute()
+
+def _artifact_proof(path):
+    p=Path(path)
+    if not p.is_absolute() or p.resolve(strict=True)!=p.absolute():raise ValueError("输出文件实际路径改变")
+    def stamp(st):
+        if not stat.S_ISREG(st.st_mode) or st.st_nlink!=1 or getattr(st,"st_file_attributes",0)&0x400:
+            raise ValueError("输出文件不是独立的普通文件")
+        if not 0<st.st_size<=_MAX_ARTIFACT_BYTES:raise ValueError("输出文件超出续做校验范围")
+        return (st.st_dev,st.st_ino,st.st_size,st.st_mtime_ns,st.st_ctime_ns)
+    before=stamp(p.stat())
+    digest=hashlib.sha256()
+    with p.open("rb") as stream:
+        opened=stamp(os.fstat(stream.fileno()))
+        # Windows path stat and open-handle fstat can expose different
+        # creation/change timestamps (observed on actual NTFS files). Compare
+        # device, inode, size and mtime across APIs; compare full metadata
+        # between reads using the SAME handle, then retain its ctime.
+        if opened[:4]!=before[:4]:raise ValueError("输出文件身份已改变")
+        total=0
+        while chunk:=stream.read(65536):
+            total+=len(chunk)
+            if total>_MAX_ARTIFACT_BYTES:raise ValueError("输出文件超出续做校验范围")
+            digest.update(chunk)
+        if total!=opened[2] or stamp(os.fstat(stream.fileno()))!=opened:
+            raise ValueError("输出文件在读取期间改变")
+    if stamp(p.stat())!=before:raise ValueError("输出文件在读取期间被替换")
+    return ArtifactProof(str(p),*opened,digest.hexdigest())
+
+def _payload(token):
+    plan=token.plan
+    return json.dumps({
+        "goal":plan.goal,
+        "steps":[(s.id,s.kind,s.arg,s.command,s.after) for s in plan.steps],
+        "artifact":token.artifact.__dict__,
+        "pending":token.pending,"trace":token.trace,"shown":token.shown,
+        "started":token.started,"attempts":token.attempts,"nonce":token.nonce
+    },ensure_ascii=False,separators=(",",":"),sort_keys=True).encode("utf-8")
+
+def _signature(token):
+    return hmac.new(_RESUME_KEY,_payload(token),hashlib.sha256).hexdigest()
+
+def _purge(now):
+    for nonce,v in list(_RESUME_LIVE.items()):
+        if now-v[1]>_RESUME_SECONDS or now<v[1]:_RESUME_LIVE.pop(nonce,None)
+    while len(_RESUME_LIVE)>=8:
+        _RESUME_LIVE.pop(next(iter(_RESUME_LIVE)))
+
+def _issue_resume(plan,artifact,pending,trace,shown,started=None,attempts=0):
+    now=time.monotonic();started=now if started is None else started
+    if not pending or attempts>=_MAX_RESUME_ATTEMPTS or now-started>_RESUME_SECONDS:return None
+    nonce=secrets.token_hex(16)
+    unsigned=ResumeToken(plan,artifact,tuple(pending),tuple(trace),tuple(shown),started,attempts,nonce,"")
+    token=ResumeToken(plan,artifact,tuple(pending),tuple(trace),tuple(shown),started,attempts,nonce,_signature(unsigned))
+    with _RESUME_LOCK:
+        _purge(now);_RESUME_LIVE[nonce]=(token.signature,started)
+    return token
+
+def _consume_resume(token):
+    if not isinstance(token,ResumeToken):raise ValueError("没有可续做的已核验任务回执")
+    now=time.monotonic()
+    if now<token.started or now-token.started>_RESUME_SECONDS or token.attempts>=_MAX_RESUME_ATTEMPTS:
+        raise ValueError("这份未完成任务回执已到期或重试次数已用完")
+    # Recompile the exact original goal and authenticate all pending operands.
+    paths(token.plan)
+    if not hmac.compare_digest(token.signature,_signature(token)):
+        raise ValueError("续做回执被改动，不执行")
+    with _RESUME_LOCK:
+        _purge(now)
+        saved=_RESUME_LIVE.get(token.nonce)
+        if saved is None or not hmac.compare_digest(saved[0],token.signature):
+            raise ValueError("这份续做回执已经使用或失效")
+        _RESUME_LIVE.pop(token.nonce,None)
+    if _artifact_proof(token.artifact.path)!=token.artifact:
+        raise ValueError("已生成文件与上次核验结果不一致，请重新指定任务")
+    # Capability check in addition to integrity check: continuation has no
+    # file write/read-source/model API and may perform only missing displays.
+    plan=token.plan;saved_paths=paths(plan)
+    if len(saved_paths)!=1 or Path(saved_paths[0][0])!=Path(token.artifact.path):
+        raise ValueError("续做输出范围与原计划不一致")
+    completed={x[0] for x in token.trace}
+    steps={s.id:s for s in plan.steps}
+    pending_ids=set()
+    for sid,kind,target in token.pending:
+        s=steps.get(sid)
+        if sid in completed or sid in pending_ids or not s or s.kind!="show_"+kind:
+            raise ValueError("续做步骤范围不合法")
+        if kind=="browser":
+            if public_web.clean_url(target)!=target:raise ValueError("续做公开网页目标无效")
+        elif kind not in ("wps","word","vscode","explorer") or Path(target)!=Path(token.artifact.path):
+            raise ValueError("续做展示文件不匹配")
+        pending_ids.add(sid)
+    if completed|pending_ids!=set(steps) or completed&pending_ids:
+        raise ValueError("这份续做没有完整覆盖原任务")
+    return token
 
 def _normalize_app(name):
     norm=tasks.normalize_app(name)
@@ -270,12 +408,32 @@ def _display(kind,target,show,cancelled):
 def run(plan,generate,show,progress=lambda _:None,cancelled=lambda:False,fetcher=public_web.fetch,researcher=public_web.research):
     trace=[];outputs=[];data={};shown=[];missing=[];written=False
     completed_steps=set()
+    display_targets={}
+    saved_proof=None
+    def checkpoint():
+        if saved_proof is None or len(outputs)!=1:return None
+        if any(s.kind[:5]!="show_" and s.id not in completed_steps for s in plan.steps):return None
+        pending=[]
+        for s in plan.steps:
+            if not s.kind.startswith("show_") or s.id in completed_steps:continue
+            kind=s.kind[5:]
+            target=display_targets.get(s.id)
+            if target is None and kind!="browser":target=saved_proof.path
+            if target is None:return None
+            pending.append((s.id,kind,target))
+        try:
+            if _artifact_proof(saved_proof.path)!=saved_proof:return None
+            return _issue_resume(plan,saved_proof,pending,trace,shown)
+        except (OSError,ValueError,RuntimeError):return None
     def unfinished(message,outcome):
         suffix="\n已核验步骤："+("\n"+"\n".join(cmd for sid,kind,cmd in trace) if trace else "无")
         if outputs:suffix+="\n已新建并回读核验（保留原结果，不重复写入）：\n"+"\n".join(outputs)
         if written and not outputs:suffix+="\n写入可能已开始但未通过回读，不自动重试、覆盖或删除。"
         if missing:suffix+="\n未确认展示：\n"+"\n".join(missing)
-        return Result(message+suffix,outcome,tuple(trace),tuple(outputs),False)
+        continuation=checkpoint()
+        if continuation is not None:
+            suffix+="\n可直接说“继续上次未完成的任务”：只核验/重试缺失窗口展示，不重新搜索、生成或写入文件。"
+        return Result(message+suffix,outcome,tuple(trace),tuple(outputs),False,continuation)
     try:
         for path,_ in paths(plan):
             p=Path(path)
@@ -316,6 +474,28 @@ def run(plan,generate,show,progress=lambda _:None,cancelled=lambda:False,fetcher
                 if not actual and cancelled():return unfinished("已停止，未确定文件是否生成。","cancelled")
                 if not actual or actual.get("verified") is not True:raise RuntimeError("文件没有通过实际回读核验")
                 outputs.append(actual["path"]);result={"text":"已新建并回读："+actual["path"],"path":actual["path"]}
+                # A proof is issued at write verification time, not on a
+                # later resume request. If it cannot be made, no resume is offered.
+                # Reuse the byte/content verification receipt from the exclusive
+                # writer instead of parsing the DOCX again. Retry transient
+                # Windows stat/read errors, never accept a different fingerprint.
+                proof_error=None
+                for attempt in range(3):
+                    if cancelled():return unfinished("任务已停止；保留已回读文件。","cancelled")
+                    try:
+                        before=_artifact_proof(actual["path"])
+                    except (OSError,ValueError,RuntimeError) as exc:
+                        proof_error=exc
+                        if attempt<2:time.sleep(.08);continue
+                        break
+                    if (before.size!=actual["bytes"] or
+                        before.digest!=actual.get("sha256") or
+                        (before.dev,before.ino)!=actual.get("identity")):
+                        proof_error=ValueError("本次创建身份或内容指纹已改变")
+                        break
+                    saved_proof=before;break
+                if saved_proof is None:
+                    raise RuntimeError("本次生成文件已回读，但核验展示前指纹失败："+str(proof_error))
             elif s.kind.startswith("show_"):
                 kind=s.kind[5:]
                 if kind=="browser":
@@ -324,17 +504,25 @@ def run(plan,generate,show,progress=lambda _:None,cancelled=lambda:False,fetcher
                     target=data[s.after[0]]["path"]
                     if Path(target)!=Path(s.arg) or not Path(target).is_file():raise RuntimeError("展示路径与本次已核验输出不一致")
                 else:raise RuntimeError("非允许的应用展示操作")
+                display_targets[s.id]=target
+                if kind!="browser":
+                    # The verified output must still exist with exactly its
+                    # original bytes and identity before handing it to an app.
+                    if saved_proof is None or _artifact_proof(target)!=saved_proof:
+                        raise RuntimeError("展示前输出文件无法确认仍为本次已回读内容")
                 ok,message=_display(kind,target,show,cancelled)
+                if kind!="browser" and _artifact_proof(target)!=saved_proof:
+                    raise RuntimeError("展示期间输出文件已改变，停止后续展示")
                 result={"text":message}
-                if cancelled():return unfinished("任务已停止。","cancelled")
                 if not ok:
                     missing.append(s.command+"："+message)
+                    if cancelled():return unfinished("任务已停止。","cancelled")
                     progress("窗口未核验，不重复写入或推断成功；继续独立的已授权步骤")
                     continue
                 shown.append(message)
             else:raise RuntimeError("未知跨应用步骤")
-            if cancelled():return unfinished("任务已停止。","cancelled")
             data[s.id]=result;trace.append((s.id,s.kind,s.command));completed_steps.add(s.id)
+            if cancelled():return unfinished("任务已停止。","cancelled")
             progress("跨应用步骤已核验："+s.id)
         if missing:return unfinished("文档流程已执行，但未核验全部明确请求的应用展示。","unverified")
         if len(completed_steps)!=len(plan.steps):return unfinished("没有完成所有步骤。","failed")
@@ -343,3 +531,60 @@ def run(plan,generate,show,progress=lambda _:None,cancelled=lambda:False,fetcher
         return Result(final,"verified",tuple(trace),tuple(outputs),True)
     except (ValueError,RuntimeError,OSError,TypeError,KeyError,SyntaxError) as exc:
         return unfinished("跨应用任务未完成："+str(exc),"blocked" if not trace or isinstance(exc,permissions.FilePermissionError) else "failed")
+
+
+def resume(token,show,progress=lambda _:None,cancelled=lambda:False):
+    """Retry only missing display steps. Requires an explicit user resume.
+
+    No source read, public search, model call, file creation, write grant or
+    overwrite can occur here. An expired/changed/replayed receipt fails closed.
+    """
+    if cancelled():return Result("已停止；没有执行续做。","cancelled",(),(),False)
+    try:receipt=_consume_resume(token)
+    except (TypeError,AttributeError,OSError,ValueError,RuntimeError) as exc:
+        return Result("不能安全续做："+str(exc),"blocked",(),(),False)
+    trace=list(receipt.trace);shown=list(receipt.shown)
+    steps={s.id:s for s in receipt.plan.steps}
+    pending=list(receipt.pending);remaining=[];missing=[]
+    output=receipt.artifact.path
+    def issue_still_valid():
+        try:
+            if _artifact_proof(output)==receipt.artifact:
+                return _issue_resume(receipt.plan,receipt.artifact,remaining,trace,shown,receipt.started,receipt.attempts+1)
+        except (OSError,ValueError,RuntimeError):pass
+        return None
+    for i,(sid,kind,target) in enumerate(pending):
+        if cancelled():
+            remaining.extend(pending[i:])
+            again=issue_still_valid()
+            return Result("续做已停止，原文档保留，不重复创建。","cancelled",tuple(trace),(output,),False,again)
+        try:
+            if _artifact_proof(output)!=receipt.artifact:raise ValueError("文件在续做期间改变")
+        except (OSError,ValueError,RuntimeError) as exc:
+            return Result("已停止续做："+str(exc)+"；请重新指定文件。","blocked",tuple(trace),(),False)
+        progress("续做未核验窗口 %d/%d：%s"%(i+1,len(pending),steps[sid].command))
+        ok,message=_display(kind,target,show,cancelled)
+        # Never carry a proof forward if the document changed during a UI
+        # operation (including an editor's accidental autosave).
+        try:
+            stable=_artifact_proof(output)==receipt.artifact
+        except (OSError,ValueError,RuntimeError):stable=False
+        if not stable:
+            return Result("已停止续做：展现窗口时文档身份或内容改变，请重新指定文件。","blocked",tuple(trace),(),False)
+        if ok:
+            trace.append((sid,steps[sid].kind,steps[sid].command));shown.append(message)
+            progress("续做窗口已核验："+sid)
+        else:
+            remaining.append((sid,kind,target));missing.append(steps[sid].command+"："+message)
+    if cancelled():
+        again=issue_still_valid()
+        return Result("续做已停止，原文档保留；没有重复创建。","cancelled",tuple(trace),(output,),False,again)
+    if remaining:
+        again=issue_still_valid()
+        message="仍有窗口展示未核验；原文档保持上次回读结果，未重复生成或写入：\n"+output+"\n\n未核验："+ "\n".join(missing)
+        if again is not None:message+="\n可以再次明确续做未完成的窗口展示。"
+        else:message+="\n安全续做次数已用完或回执已失效，请手动打开或重新指定文件。"
+        return Result(message,"unverified",tuple(trace),(output,),False,again)
+    if len({x[0] for x in trace})!=len(receipt.plan.steps):
+        return Result("续做后仍缺少已核验步骤；未宣称全部完成。","failed",tuple(trace),(output,),False)
+    return Result("已成功续做并核验全部剩余展示；没有重新读取、生成或写入原文档：\n"+output+"\n\n实际展示回执：\n"+"\n".join(shown),"verified",tuple(trace),(output,),True)

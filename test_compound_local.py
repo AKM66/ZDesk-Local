@@ -114,4 +114,14 @@ class CompoundTests(unittest.TestCase):
         self.assertIsNone(c.validate_model_plan("先计算 25乘36，接下来计算 100加9，再删除文件",["计算 25乘36","计算 100加9"]))
         self.assertIsNone(c.model_plan(goal,Mock(return_value='{"commands":["执行命令","计算 100加9"]}')))
 
+    def test_model_retained_connective_is_safely_stripped_before_exact_validation(self):
+        goal="计算 25*36，另外帮我计算 100+9"
+        model=Mock(return_value=json.dumps({"commands":["计算 25*36","另外帮我计算 100+9"]},ensure_ascii=False))
+        plan=c.model_plan(goal,model)
+        self.assertIsNotNone(plan);model.assert_called_once()
+        self.assertTrue(c.run(plan,Mock()).completed)
+        self.assertIsNone(c.model_plan(goal,Mock(return_value='{"commands":["计算 25*36","另外帮我计算 100+8"]}')))
+        hidden="计算 25*36，另外不要计算 100+9"
+        self.assertIsNone(c.model_plan(hidden,model))
+
 if __name__=="__main__":unittest.main()

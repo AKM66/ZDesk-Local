@@ -34,6 +34,23 @@ class ChatBudgetTests(unittest.TestCase):
         result=model_local.compact_chat_messages([{"role":"system","content":"规则"},{"role":"user","content":"以前"},latest],1024)
         self.assertEqual(result[-1],latest)
 
+    def test_standalone_social_keeps_system_and_one_complete_recent_turn(self):
+        messages=[{"role":"system","content":"你的名字是 ZDesk，用户保存了偏好"},
+                  {"role":"user","content":"旧问题"},{"role":"assistant","content":"旧答案"},
+                  {"role":"user","content":"最近的问题"},{"role":"assistant","content":"最近回答"},
+                  {"role":"user","content":"谢谢你！"}]
+        self.assertEqual(model_local.compact_chat_messages(messages,96),[messages[0],*messages[3:]])
+        self.assertEqual(model_local.compact_chat_messages(messages,96,social_fast=False),messages)
+    def test_short_followup_and_screen_never_take_social_fast_path(self):
+        messages=[{"role":"system","content":"规则"},
+                  {"role":"user","content":"代码是 7392"},{"role":"assistant","content":"已记住"},
+                  {"role":"user","content":"另一个问题"},{"role":"assistant","content":"回答完毕"},
+                  {"role":"user","content":"一句话回答刚才的代码是什么？"}]
+        self.assertEqual(model_local.compact_chat_messages(messages,192),messages)
+        self.assertEqual(model_local.compact_chat_messages(messages,96),messages)
+        messages[-1]={"role":"user","content":"你好","images":["fixture"]}
+        self.assertEqual(model_local.compact_chat_messages(messages,96),messages)
+
 class GateTimingTests(unittest.TestCase):
     def setUp(self):latency_local.reset()
     def test_cancelled_wait_does_not_dispatch_or_unlock_owner(self):

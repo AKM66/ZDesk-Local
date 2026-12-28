@@ -199,13 +199,13 @@ def capture_once(root,runtime=None):
 
 
 def transcribe_pcm(runtime,encoded):
-    """Decode only the explicitly held PCM buffer; VAD never touches a device."""
+    """Decode only explicitly held PCM; VAD never opens a live device."""
     import numpy as np
     if not isinstance(encoded,str) or len(encoded)>690000:raise ValueError("invalid PCM")
     raw=base64.b64decode(encoded,validate=True)
     if len(raw)>RATE*2*16 or len(raw)%2:raise ValueError("invalid PCM length")
     samples=np.frombuffer(raw,dtype="<i2").astype(np.float32)/32768
-    if len(samples)<RATE//8:return {"text":"","listen_outcome":"silence","speech_segments":0}
+    if len(samples)<RATE//8:return {"text":"","listen_outcome":"silence","speech_segments":0,"speech_seconds":0.0}
     vad=runtime.vad()
     segments=[]
     try:
@@ -216,13 +216,26 @@ def transcribe_pcm(runtime,encoded):
             vad.accept_waveform(block)
         vad.flush()
         while not vad.empty():
-            segment=np.asarray(vad.front.samples,dtype=np.float32).copy()
+            front=vad.front
+            count=len(front.samples)
+            start=getattr(front,"start",None)
+            if count:segments.append((start,count))
             vad.pop()
-            if len(segment):segments.append(segment)
-        if not segments:return {"text":"","listen_outcome":"silence","speech_segments":0}
-        # Decode the whole captured utterance, retaining natural pauses.
-        text=transcribe(runtime.asr(),samples)
-        return {"text":text,"listen_outcome":"speech" if text else "unclear","speech_segments":len(segments)}
+        if not segments:return {"text":"","listen_outcome":"silence","speech_segments":0,"speech_seconds":0.0}
+        # Only remove outer quiet, not clause pauses. Bad/old bindings without
+        # verified sample timestamps decode the original buffer instead.
+        valid=all(type(start) is int and 0<=start<len(samples) and count>0
+                  for start,count in segments)
+        if valid:
+            margin=RATE//5
+            left=max(0,min(start for start,count in segments)-margin)
+            right=min(len(samples),max(start+count for start,count in segments)+margin)
+            audio=samples[left:right] if right>left else samples
+        else:audio=samples
+        text=transcribe(runtime.asr(),audio)
+        duration=sum(count for start,count in segments)/RATE
+        return {"text":text,"listen_outcome":"speech" if text else "unclear",
+                "speech_segments":len(segments),"speech_seconds":round(duration,3)}
     finally:runtime.reset_audio()
 
 

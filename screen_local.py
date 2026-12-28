@@ -12,7 +12,7 @@ import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from PIL import Image, ImageChops, ImageGrab, ImageStat
+from PIL import Image, ImageChops, ImageFilter, ImageGrab, ImageStat
 
 USER = ctypes.windll.user32
 USER.GetForegroundWindow.restype = ctypes.c_void_p
@@ -87,7 +87,7 @@ def invoke_native(hwnd,evidence):
     want={"runtime_id":evidence["runtime_id"],"text":evidence["text"],"rect":list(evidence["rect"]),
           "native_name":evidence.get("native_name",evidence["text"]),
           "label_origin":evidence.get("label_origin","name")}
-    for key in ("process_id","native_role","automation_id"):
+    for key in ("process_id","native_role","automation_id","class_name"):
         if key in evidence:want[key]=evidence[key]
     payload={"hwnd":int(hwnd),"invoke":want}
     try:
@@ -207,9 +207,10 @@ def make_targets(data, box):
                 entry["invokable"]=bool(obj.get("invokable",False))
                 entry["automation_id"]=str(obj.get("automation_id",""))[:80]
                 origin=obj.get("label_origin","name")
-                entry["label_origin"]=origin if origin in ("name","help","unlabeled") else "name"
+                entry["label_origin"]=origin if origin in ("name","help","labeled_by","unlabeled") else "name"
                 entry["native_name"]=str(obj.get("native_name",label))[:100].strip()
                 if obj.get("native_role"):entry["native_role"]=str(obj["native_role"])[:40]
+                if obj.get("class_name"):entry["class_name"]=str(obj["class_name"])[:80]
                 if type(obj.get("process_id")) is int and obj["process_id"]>0:entry["process_id"]=obj["process_id"]
                 if type(obj.get("selected")) is bool:entry["selected"]=obj["selected"]
                 if obj.get("toggle_state") in ("On","Off","Indeterminate"):entry["toggle_state"]=obj["toggle_state"]
@@ -269,13 +270,82 @@ def candidate_regions(image, limit=6, include_icons=False):
         if len(out)>=limit:break
     return out
 
+def glyph_regions(image, limit=18):
+    """Contrast components for line/transparent icons; geometry only, never labels.
+
+    Detect edges on a higher-resolution image than the flat-panel scan. A
+    small dilation joins adjacent anti-aliased strokes, not distant controls.
+    Bounds are mapped to original physical pixels; candidates are preview-only.
+    """
+    small=image.convert("RGB")
+    small.thumbnail((760,560),Image.Resampling.LANCZOS)
+    if min(small.size)<5:return []
+    w,h=small.size; sx=image.width/w;sy=image.height/h
+    masks=[]
+    for band in small.split():
+        masks.append(ImageChops.difference(band.filter(ImageFilter.MaxFilter(3)),band.filter(ImageFilter.MinFilter(3))))
+    edges=ImageChops.lighter(ImageChops.lighter(masks[0],masks[1]),masks[2])
+    # Fixed minimum contrast suppresses JPEG noise and faint background texture.
+    mask=bytearray(edges.point(lambda p: 1 if p>=35 else 0).filter(ImageFilter.MaxFilter(3)).tobytes())
+    candidates=[]
+    for i in range(w*h):
+        if not mask[i]:continue
+        mask[i]=0;stack=[i];l=r=i%w;t=b=i//w;n=0
+        while stack:
+            j=stack.pop();x=j%w;y=j//w;n+=1
+            l=min(l,x);r=max(r,x);t=min(t,y);b=max(b,y)
+            for k in (j-1 if x else -1,j+1 if x<w-1 else -1,j-w if y else -1,j+w if y<h-1 else -1):
+                if k>=0 and mask[k]:mask[k]=0;stack.append(k)
+        pw=(r-l+1)*sx;ph=(b-t+1)*sy
+        if not (10<=pw<=min(120,image.width*.4) and 8<=ph<=min(120,image.height*.4) and .32<=pw/ph<=3.1):continue
+        density=n/((r-l+1)*(b-t+1))
+        if density<.11:continue
+        # Penalize big solid patches and unbounded lines; favor well-formed compact shapes.
+        score=math.sqrt(n)*min(pw,ph)/max(pw,ph)*(1.15 if density<=.85 else .85)
+        pad=max(4,round(min(pw,ph)*.10))
+        rect=(max(0,round(l*sx)-pad),max(0,round(t*sy)-pad),min(image.width,round((r+1)*sx)+pad),min(image.height,round((b+1)*sy)+pad))
+        candidates.append((score,rect))
+    # Spatial diversity: a dense toolbar must not consume every candidate.
+    # Rank the strongest component of each 4x3 cell first; then fill remaining.
+    cells={}
+    for score,rect in sorted(candidates,reverse=True):
+        cx=(rect[0]+rect[2])//2;cy=(rect[1]+rect[3])//2
+        cell=(min(3,int(4*cx/image.width)),min(2,int(3*cy/image.height)))
+        cells.setdefault(cell,[]).append((score,rect))
+    out=[]
+    depth=0
+    while len(out)<limit:
+        layer=sorted((items[depth] for items in cells.values() if len(items)>depth),reverse=True)
+        if not layer:break
+        for _,r in layer:
+            if not any(overlapping_rect(r,old,.8) and rect_close(r,old) for old in out):out.append(r)
+            if len(out)>=limit:break
+        depth+=1
+    return out
+
+
+def ocr_tiles(size):
+    """Overlapping viewport tiles expose tiny borderless/dense text without guessing a target."""
+    w,h=size
+    if w<480 or h<300:return []
+    # 12% overlap keeps complete text near tile seams.
+    dx,dy=round(w*.06),round(h*.06)
+    return [(x0,y0,x1,y1) for y0,y1 in ((0,h//2+dy),(h//2-dy,h))
+            for x0,x1 in ((0,w//2+dx),(w//2-dx,w))]
+
+
 def region_ocr(crop):
-    regions=candidate_regions(crop)
+    panels=candidate_regions(crop)
+    # Free-form applications may have no flat buttons at all. Keep a bounded
+    # set of overlapping high-resolution tiles, reserved beyond panel crops.
+    tiles=ocr_tiles(crop.size) if crop.width>=1200 or len(panels)<3 else []
+    # Eight crops at most; don't starve the other halves of the viewport.
+    regions=[(r,False) for r in panels[:8-len(tiles)]]+[(r,True) for r in tiles]
     def read_region(pair):
-        ordinal,box=pair
+        ordinal,(box,tile)=pair
         x0,y0,x1,y1=box
         patch=crop.crop(box)
-        scale=max(1,min(3,180/patch.height,2000/patch.width))
+        scale=max(1,min(2,2000/patch.width,1500/patch.height)) if tile else max(1,min(3,180/patch.height,2000/patch.width))
         if scale>1:patch=patch.resize((round(patch.width*scale),round(patch.height*scale)),Image.Resampling.LANCZOS)
         sx=patch.width/(x1-x0);sy=patch.height/(y1-y0)
         try:rows=probe(0,patch).get("ocr",[])
@@ -288,6 +358,10 @@ def region_ocr(crop):
                 item=dict(item,role="region")
             r2=[round(r[0]/sx)+x0,round(r[1]/sy)+y0,round(r[2]/sx)+x0,round(r[3]/sy)+y0]
             if valid_rect(r2,box):
+                # A cut word/line at an internal seam is not reliable text;
+                # the overlapping neighboring tile can see the intact label.
+                if tile and ((x0>0 and r2[0]<=x0+3) or (y0>0 and r2[1]<=y0+3) or
+                             (x1<crop.width and r2[2]>=x1-3) or (y1<crop.height and r2[3]>=y1-3)):continue
                 item=dict(item)
                 if type(item.get("line_id")) is int:item["line_id"]=(ordinal+1)*10000+item["line_id"] # crop-local line IDs must not bridge crops
                 result.append(dict(item,rect=r2))
@@ -522,7 +596,7 @@ def resolve_action(result, targets, box, vision=False):
             r=found["rect"]
             action["x"],action["y"]=(r[0]+r[2])//2,(r[1]+r[3])//2
             action["evidence"] = found
-            if found.get("source")=="region" or found.get("label_origin")=="unlabeled" or found.get("clipped"):
+            if found.get("source")=="region" or found.get("label_origin") in ("unlabeled","labeled_by") or found.get("clipped"):
                 action["manual_only"]=True
             if kind in ("click","double_click","right_click","drag") and found.get("text"):
                 same_label=[t for t in targets if canonical(t.get("text","")) in _target_terms(found["text"]) and (t["source"]=="ocr" or t["role"] in INTERACTIVE)]
@@ -579,11 +653,21 @@ def screen_still_matches(old, new, action):
         return False
     changed=changed_region(diff)
     if changed:return False
+    def stable_context(evidence,bounds):
+        if evidence.get("source")!="region" and evidence.get("label_origin") not in ("unlabeled","labeled_by"):return True
+        # An anonymous icon can retain identical pixels while its row or menu
+        # changes meaning. Require its immediate surroundings to remain stable.
+        l,t,r,b=bounds
+        pad=max(26,min(64,max(r-l,b-t)))
+        context=(max(0,l-pad),max(0,t-pad),min(old.width,r+pad),min(old.height,b+pad))
+        delta=ImageChops.difference(old.crop(context).convert("RGB"),new.crop(context).convert("RGB"))
+        return not changed_region(delta)
+    if not stable_context(action.get("evidence",{}),box):return False
     if action.get("action")=="drag":
         dest=action.get("destination_evidence",{}).get("rect")
         if not dest:return False
         r=(max(0,dest[0]),max(0,dest[1]),min(old.width,dest[2]),min(old.height,dest[3]))
         if r[2]<=r[0] or r[3]<=r[1]:return False
         delta=ImageChops.difference(old.crop(r).convert("RGB"),new.crop(r).convert("RGB"))
-        return not changed_region(delta)
+        return not changed_region(delta) and stable_context(action.get("destination_evidence",{}),r)
     return True

@@ -1,4 +1,4 @@
-$ErrorActionPreference = 'Stop'
+﻿$ErrorActionPreference = 'Stop'
 [Console]::InputEncoding = [Text.UTF8Encoding]::new($false)
 [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
 $req = [Console]::In.ReadToEnd() | ConvertFrom-Json
@@ -46,9 +46,13 @@ public static class ZDeskForeground {
             $aid=[string]$cur.AutomationId
             if ($aid.Substring(0,[Math]::Min(80,$aid.Length)) -cne [string]$want.automation_id) { throw 'UIA automation ID changed' }
         }
+        if ($want.class_name -and ([string]$cur.ClassName).Substring(0,[Math]::Min(80,([string]$cur.ClassName).Length)) -cne [string]$want.class_name) { throw 'UIA control class changed' }
         if ($want.label_origin -eq 'help') {
             $help=[string]$cur.HelpText
             if ($help.Trim() -cne [string]$want.text) { throw 'UIA help label changed' }
+        } elseif ($want.label_origin -eq 'labeled_by') {
+            $associated=$cur.LabeledBy
+            if ($null -eq $associated -or ([string]$associated.Current.Name).Trim() -cne [string]$want.text) {throw 'UIA associated label changed'}
         } elseif ($want.label_origin -ne 'unlabeled' -and $name -cne [string]$want.text) { throw 'UIA control label changed' }
         $rect=$cur.BoundingRectangle
         $old=@($want.rect)
@@ -95,6 +99,8 @@ try {
                         try {
                             $pattern=$null
                             if ($e.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern,[ref]$pattern)) { $role='Button' }
+                            elseif ($e.TryGetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern,[ref]$pattern)) { $role='ToggleButton' }
+                            elseif ($e.TryGetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern,[ref]$pattern)) { $role='ListItem' }
                         } catch {}
                     }
                 }
@@ -105,7 +111,18 @@ try {
                         try { $help=([string]$c.HelpText).Trim() } catch { $help='' }
                         if ($help.Length -gt 0 -and $help.Length -le 100 -and $help -notmatch '[\x00-\x1f]') {
                             $label=$help;$origin='help'
-                        } else { $origin='unlabeled' }
+                        } else {
+                            $origin='unlabeled'
+                            try {
+                                $associated=$c.LabeledBy
+                                if ($null -ne $associated -and $associated.Current.ProcessId -eq $c.ProcessId) {
+                                    $associatedName=([string]$associated.Current.Name).Trim()
+                                    if ($associatedName.Length -gt 0 -and $associatedName.Length -le 100 -and $associatedName -notmatch '[\x00-\x1f]') {
+                                        $label=$associatedName;$origin='labeled_by'
+                                    }
+                                }
+                            } catch {}
+                        }
                     }
                     $b=$c.BoundingRectangle
                     if (-not $b.IsEmpty -and $b.Width -gt 2 -and $b.Height -gt 2 -and ($label.Length -gt 0 -or $role -notin @('Text'))) {
@@ -117,7 +134,7 @@ try {
                                 elseif ($role -eq 'Edit') { $editable=$true }
                             } catch {}
                         }
-                        $runtime=@();$invokable=$false;$value='';$valueKnown=$false;$automationId=''
+                        $runtime=@();$invokable=$false;$value='';$valueKnown=$false;$automationId='';$className=[string]$c.ClassName
                         try { $runtime=@($e.GetRuntimeId()); $automationId=[string]$c.AutomationId } catch {}
                         try { $ip=$null;$invokable=$e.TryGetCurrentPattern([Windows.Automation.InvokePattern]::Pattern,[ref]$ip) } catch {}
                         if ($editable -and $c.HasKeyboardFocus) {
@@ -132,7 +149,7 @@ try {
                         try {$p=$null;if($e.TryGetCurrentPattern([Windows.Automation.SelectionItemPattern]::Pattern,[ref]$p)){$selected=[bool]$p.Current.IsSelected}}catch{}
                         try {$p=$null;if($e.TryGetCurrentPattern([Windows.Automation.TogglePattern]::Pattern,[ref]$p)){$toggle=[string]$p.Current.ToggleState}}catch{}
                         try {$p=$null;if($e.TryGetCurrentPattern([Windows.Automation.ExpandCollapsePattern]::Pattern,[ref]$p)){$expanded=[string]$p.Current.ExpandCollapseState}}catch{}
-                        $uia.Add([ordered]@{source='uia';text=$label.Substring(0,[Math]::Min(100,$label.Length));native_name=$name.Substring(0,[Math]::Min(100,$name.Length)).Trim();label_origin=$origin;native_role=$nativeRole;process_id=[int]$c.ProcessId;selected=$selected;toggle_state=$toggle;expand_state=$expanded;role=$role;rect=@([int]$b.Left,[int]$b.Top,[int]$b.Right,[int]$b.Bottom);focused=[bool]$c.HasKeyboardFocus;editable=$editable;runtime_id=$runtime;invokable=[bool]$invokable;automation_id=$automationId.Substring(0,[Math]::Min(80,$automationId.Length));value=$value.Substring(0,[Math]::Min(300,$value.Length));value_known=[bool]$valueKnown})
+                        $uia.Add([ordered]@{source='uia';text=$label.Substring(0,[Math]::Min(100,$label.Length));native_name=$name.Substring(0,[Math]::Min(100,$name.Length)).Trim();label_origin=$origin;native_role=$nativeRole;class_name=$className.Substring(0,[Math]::Min(80,$className.Length));process_id=[int]$c.ProcessId;selected=$selected;toggle_state=$toggle;expand_state=$expanded;role=$role;rect=@([int]$b.Left,[int]$b.Top,[int]$b.Right,[int]$b.Bottom);focused=[bool]$c.HasKeyboardFocus;editable=$editable;runtime_id=$runtime;invokable=[bool]$invokable;automation_id=$automationId.Substring(0,[Math]::Min(80,$automationId.Length));value=$value.Substring(0,[Math]::Min(300,$value.Length));value_known=[bool]$valueKnown})
                     }
                 }
                 $child=$walker.GetFirstChild($e)

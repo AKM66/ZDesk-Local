@@ -1,6 +1,7 @@
 import json,tempfile,unittest
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import Mock,patch
+from dataclasses import replace
 import cross_app_local as cross
 import file_permissions as perm
 import office_local as office
@@ -153,5 +154,151 @@ class CrossAppTests(unittest.TestCase):
             self.assertEqual(calls,[["s1"],["s3"],["s1","s3"]])
             body=office.read_data(out)["text"]
             self.assertIn(PAGE["url"],body);self.assertIn(SECOND["url"],body)
+
+    def _fixture_incomplete(self,p,failed=("wps",)):
+        out=p/"report.docx";plan=self.plan(out)
+        model=Mock(return_value='{"text":"资料摘要","sources":["s1"]}')
+        retrieve=Mock(return_value=[PAGE])
+        def show(kind,target,cancelled):
+            return {"verified":kind not in failed,"message":"fixture receipt "+kind,"target":target}
+        with perm.using(perm.grant_after_confirmation([perm.intent(out)])):
+            result=cross.run(plan,model,show,researcher=retrieve)
+        self.assertEqual(result.outcome,"unverified");self.assertIsNotNone(result.checkpoint)
+        return out,result,model,retrieve
+
+    def test_resume_only_missing_window_no_write_or_model(self):
+        with self.fixture() as root,perm.strict_tests():
+            out,first,model,retrieve=self._fixture_incomplete(Path(root))
+            original=out.read_bytes();proof=first.checkpoint.artifact
+            self.assertIn("继续上次未完成的任务",first.message)
+            self.assertEqual([x[1] for x in first.checkpoint.pending],["wps"])
+            show=Mock(return_value={"verified":True,"message":"fixture: actual WPS window","target":str(out)})
+            # Under strict permissions with no active write grant, resume can
+            # only show the old verified artifact. It cannot rewrite anything.
+            with patch.object(office,"write_new",side_effect=AssertionError("resume must never write")):
+                result=cross.resume(first.checkpoint,show)
+            self.assertTrue(result.completed,result.message)
+            self.assertEqual(result.outcome,"verified");self.assertIsNone(result.checkpoint)
+            self.assertEqual(len(result.trace),len(first.checkpoint.plan.steps))
+            self.assertEqual(out.read_bytes(),original)
+            self.assertEqual(cross._artifact_proof(out),proof)
+            self.assertEqual(show.call_args.args[:2],("wps",str(out)))
+            model.assert_called_once();retrieve.assert_called_once()
+            blocked=cross.resume(first.checkpoint,show)
+            self.assertEqual(blocked.outcome,"blocked");self.assertEqual(show.call_count,1)
+
+    def test_resume_multiple_missing_then_retry_only_failed(self):
+        with self.fixture() as root,perm.strict_tests():
+            out,first,model,retrieve=self._fixture_incomplete(Path(root),failed=("browser","wps","explorer"))
+            calls=[]
+            def retry(kind,target,cancelled):
+                calls.append((kind,target))
+                return {"verified":kind!="wps","message":"fixture verification","target":target}
+            result=cross.resume(first.checkpoint,retry)
+            self.assertEqual(result.outcome,"unverified");self.assertIsNotNone(result.checkpoint)
+            self.assertEqual(calls,[("browser",PAGE["url"]),("wps",str(out)),("explorer",str(out))])
+            self.assertEqual([x[1] for x in result.checkpoint.pending],["wps"])
+            final=cross.resume(result.checkpoint,lambda k,t,c:{"verified":True,"message":"fixture verified","target":t})
+            self.assertTrue(final.completed,final.message)
+            self.assertEqual(len({x[0] for x in final.trace}),len(first.checkpoint.plan.steps))
+            model.assert_called_once();retrieve.assert_called_once()
+
+    def test_changed_or_replaced_output_stops_before_display(self):
+        with self.fixture() as root,perm.strict_tests():
+            out,first,_,_=self._fixture_incomplete(Path(root))
+            original=out.read_bytes()
+            replacement=bytearray(original);replacement[len(replacement)//2]^=1
+            out.write_bytes(replacement)
+            show=Mock()
+            result=cross.resume(first.checkpoint,show)
+            self.assertEqual(result.outcome,"blocked");show.assert_not_called()
+            # Even if original bytes are restored, an edited receipt cannot
+            # be reused after rejection.
+            out.write_bytes(original)
+            self.assertEqual(cross.resume(first.checkpoint,show).outcome,"blocked")
+            show.assert_not_called()
+
+    def test_tampered_receipt_expiry_and_explicit_resume_parser(self):
+        with self.fixture() as root,perm.strict_tests():
+            out,first,_,_=self._fixture_incomplete(Path(root))
+            show=Mock(return_value={"verified":True,"message":"fixture verified","target":str(out)})
+            sid,kind,_=first.checkpoint.pending[0]
+            forged=replace(first.checkpoint,pending=((sid,kind,"E:/other.docx"),))
+            result=cross.resume(forged,show)
+            self.assertEqual(result.outcome,"blocked");show.assert_not_called()
+            with patch.object(cross.time,"monotonic",return_value=first.checkpoint.started+cross._RESUME_SECONDS+1):
+                self.assertEqual(cross.resume(first.checkpoint,show).outcome,"blocked")
+            show.assert_not_called()
+            self.assertTrue(cross.resume(first.checkpoint,show).completed)
+        for phrase in ("继续上次未完成的任务","重试上次失败的流程","接着完成刚才的任务","继续未核验的窗口展示"):
+            with self.subTest(phrase=phrase):self.assertTrue(cross.is_resume_request(phrase))
+        for phrase in ("继续","重新执行上次任务","继续上次任务并删除文件","不要继续上次任务","继续打开WPS"):
+            with self.subTest(phrase=phrase):self.assertFalse(cross.is_resume_request(phrase))
+
+    def test_three_explicit_retry_attempts_then_no_checkpoint(self):
+        with self.fixture() as root,perm.strict_tests():
+            out,first,_,_=self._fixture_incomplete(Path(root))
+            show=Mock(return_value={"verified":False,"message":"fixture: window still not visible"})
+            result=first
+            for i in range(3):
+                self.assertIsNotNone(result.checkpoint)
+                result=cross.resume(result.checkpoint,show)
+            self.assertEqual(result.outcome,"unverified");self.assertIsNone(result.checkpoint)
+            self.assertEqual(show.call_count,3);self.assertTrue(out.is_file())
+            self.assertIn("次数已用完",result.message)
+
+    def test_cancelled_resume_does_not_consume_unused_receipt(self):
+        with self.fixture() as root,perm.strict_tests():
+            out,first,_,_=self._fixture_incomplete(Path(root))
+            show=Mock(return_value={"verified":True,"message":"fixture verified","target":str(out)})
+            self.assertEqual(cross.resume(first.checkpoint,show,cancelled=lambda:True).outcome,"cancelled")
+            show.assert_not_called()
+            self.assertTrue(cross.resume(first.checkpoint,show).completed)
+
+    def test_first_proof_transient_read_retries_without_writing_again(self):
+        with self.fixture() as root,perm.strict_tests():
+            out=Path(root)/"report.docx";plan=self.plan(out)
+            real_proof=cross._artifact_proof;calls=[]
+            def proof(path):
+                calls.append(path)
+                if len(calls)==1:raise OSError("transient file metadata")
+                return real_proof(path)
+            with perm.using(perm.grant_after_confirmation([perm.intent(out)])),patch.object(cross,"_artifact_proof",side_effect=proof),patch.object(office,"write_new",wraps=office.write_new) as writer:
+                result=cross.run(plan,Mock(return_value='{"text":"资料摘要","sources":["s1"]}'),lambda k,t,c:{"verified":True,"message":"fixture","target":t},researcher=lambda *_:[PAGE])
+                self.assertTrue(result.completed,result.message);writer.assert_called_once()
+                self.assertGreater(len(calls),1)
+    def test_changed_bytes_after_verified_writer_blocks_display(self):
+        with self.fixture() as root,perm.strict_tests():
+            out=Path(root)/"report.docx";plan=self.plan(out)
+            original=office.write_new
+            def tampered(path,data,cancelled):
+                result=original(path,data,cancelled)
+                # This is the explicitly disposable test fixture, never a user file.
+                with Path(path).open("ab") as f:f.write(b"changed test content")
+                return result
+            show=Mock()
+            with perm.using(perm.grant_after_confirmation([perm.intent(out)])),patch.object(office,"write_new",side_effect=tampered):
+                result=cross.run(plan,Mock(return_value='{"text":"资料摘要","sources":["s1"]}'),show,researcher=lambda *_:[PAGE])
+            self.assertFalse(result.completed);self.assertIsNone(result.checkpoint)
+            self.assertIn("内容指纹已改变",result.message)
+            # Browser is a separate public-source step; never show changed file.
+            self.assertFalse(any(call.args[0] in ("wps","explorer") for call in show.call_args_list))
+
+    def test_windows_path_and_handle_ctime_can_differ_without_identity_change(self):
+        import os
+        from types import SimpleNamespace
+        with self.fixture() as root:
+            out=Path(root)/"same.txt";out.write_text("fixture",encoding="utf-8")
+            real=os.fstat
+            def handle_stat(fd):
+                st=real(fd)
+                values={k:getattr(st,k) for k in ("st_dev","st_ino","st_size","st_mtime_ns","st_ctime_ns","st_mode","st_nlink")}
+                values["st_file_attributes"]=getattr(st,"st_file_attributes",0)
+                values["st_ctime_ns"]=out.stat().st_ctime_ns+1000000
+                return SimpleNamespace(**values)
+            with patch.object(cross.os,"fstat",side_effect=handle_stat):
+                first=cross._artifact_proof(out);second=cross._artifact_proof(out)
+                self.assertEqual(first,second)
+                self.assertEqual(first.ino,out.stat().st_ino)
 
 if __name__=="__main__":unittest.main()

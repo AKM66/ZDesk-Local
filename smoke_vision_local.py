@@ -30,4 +30,21 @@ def main():
     for region in regions:
         assert v.action_policy({"action":"click","target":region["id"],"reason":"icon"},regions,box,"click plus",True)["manual_only"]
     print("PASS",round(time.perf_counter()-start,2),"seconds; explicit Chinese target grounded; icons preview-only",len(regions))
-if __name__=="__main__":main()
+def dense_borderless():
+    """Real WinRT on four borderless labels, each in a different 1920x1080 tile."""
+    im=Image.new("RGB",(1920,1080),"#242936");d=ImageDraw.Draw(im)
+    font=ImageFont.truetype("C:/Windows/Fonts/msyh.ttc",16)
+    labels=[((160,100),"Export results"),((1430,160),"下一步"),((140,860),"Local tools"),((1470,850),"模型设置")]
+    for pos,label in labels:d.text(pos,label,font=font,fill="#f8f8f8")
+    box=(0,0,*im.size)
+    start=time.perf_counter()
+    rows,errors,seconds=s.inspect_frame(0,im,box)
+    assert not errors,errors
+    merged,errors,seconds=s.augment_regions(im,box,rows)
+    assert not errors,errors
+    for (x,y),label in labels:
+        matches=[r for r in merged if s.canonical(r["text"])==s.canonical(label) and abs(r["rect"][0]-x)<25 and abs(r["rect"][1]-y)<25]
+        assert matches,label
+    print("PASS dense borderless mixed labels",round(time.perf_counter()-start,2),"seconds; all four labels located")
+
+if __name__=="__main__":main();dense_borderless()

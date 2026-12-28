@@ -152,6 +152,7 @@ def visible(targets,goal):
         entry={"id":t["id"],"label":(nav_label(t.get("text","")) or t.get("text",""))[:75],
                "role":t.get("role",""),"source":t["source"],"center":[(l[0]+r[0])//2,(l[1]+r[1])//2]}
         if t.get("label_origin")=="help":entry["label_source"]="native_tooltip"
+        if t.get("label_origin")=="labeled_by":entry["label_source"]="associated_label"
         if not t.get("text"):entry["label_source"]="unlabeled"
         if t.get("clipped"):entry["partially_visible"]=True
         for key in ("selected","toggle_state","expand_state"):
@@ -166,6 +167,7 @@ def mark_regions(frame,box,targets,limit=8):
     image-region preview, not evidence of a safe clickable action. Its native
     label, if independently found, is represented by its separate U ID.
     """
+    limit=max(1,min(12,int(limit)))
     crop=frame.crop(box).convert("RGB")
     # Resize first so overlays stay legible even at high DPI.
     original=crop.size
@@ -177,9 +179,21 @@ def mark_regions(frame,box,targets,limit=8):
     native=[t for t in targets if t.get("source")=="uia" and t.get("role") in screen.INTERACTIVE
             and not t.get("text") and t.get("runtime_id") and not t.get("clipped")]
     native.sort(key=lambda t:(not t.get("invokable"),(t["rect"][2]-t["rect"][0])*(t["rect"][3]-t["rect"][1])))
-    candidates=[(t["rect"],"native") for t in native]
-    candidates += [((l+box[0],t+box[1],r+box[0],b+box[1]),"shape")
-                   for l,t,r,b in screen.candidate_regions(frame.crop(box),limit=limit*2,include_icons=True)]
+    native_candidates=[(t["rect"],"native") for t in native]
+    candidates=native_candidates[:max(1,limit//2)]
+    local=frame.crop(box)
+    # Interleave compact panel and higher-resolution contrast components so
+    # one detector cannot consume all marker slots in a dense toolbar.
+    panels=screen.candidate_regions(local,limit=limit*3,include_icons=True)
+    glyphs=screen.glyph_regions(local,limit=limit*3)
+    def absolute_regions(rows,origin):
+        return [((l+box[0],t+box[1],r+box[0],b+box[1]),origin) for l,t,r,b in rows]
+    flat=absolute_regions(panels,"shape");edge=absolute_regions(glyphs,"glyph")
+    for i in range(max(len(flat),len(edge))):
+        if i<len(edge):candidates.append(edge[i])
+        if i<len(flat):candidates.append(flat[i])
+    # Extra unnamed native candidates fill any remaining marker slots.
+    candidates.extend(native_candidates[max(1,limit//2):])
     for rect,origin in candidates:
         absolute=screen.valid_rect(rect,box)
         if not absolute:continue
@@ -203,6 +217,28 @@ def mark_regions(frame,box,targets,limit=8):
         draw.rectangle((tx,ty,min(tx+23,crop.width-1),min(ty+12,crop.height-1)),fill="#ffbd22")
         draw.text((tx+2,ty),id,fill="#000000")
         if len(extra)>=limit:break
+    if extra and any(min((r["rect"][2]-r["rect"][0])*sx,(r["rect"][3]-r["rect"][1])*sy)<30 for r in extra):
+        # Small icons shrink to a few pixels in a full-screen VLM input.
+        # Append an enlarged contact sheet of the *same* real marked regions,
+        # retaining original context in the top map and never making new IDs.
+        columns=min(4,len(extra));rows=(len(extra)+columns-1)//columns
+        cell_h=94;sheet_h=rows*cell_h+18
+        crop.thumbnail((960,max(180,960-sheet_h)),Image.Resampling.LANCZOS)
+        canvas=Image.new("RGB",(max(crop.width,columns*112),crop.height+sheet_h),"#131921")
+        canvas.paste(crop,((canvas.width-crop.width)//2,0))
+        detail=ImageDraw.Draw(canvas)
+        detail.text((6,crop.height+3),"Same observed regions (enlarged, preview only)",fill="#f6f6f6")
+        cell_w=canvas.width//columns
+        for i,item in enumerate(extra):
+            l,t,r,b=item["rect"];pad=max(4,min(16,round(min(r-l,b-t)*.18)))
+            bounds=(max(box[0],l-pad),max(box[1],t-pad),min(box[2],r+pad),min(box[3],b+pad))
+            patch=frame.crop(bounds).convert("RGB")
+            ratio=min((cell_w-16)/patch.width,70/patch.height)
+            patch=patch.resize((max(1,round(patch.width*ratio)),max(1,round(patch.height*ratio))),Image.Resampling.LANCZOS)
+            x=(i%columns)*cell_w;y=crop.height+18+(i//columns)*cell_h
+            detail.text((x+6,y+2),item["id"],fill="#ffbd22")
+            canvas.paste(patch,(x+(cell_w-patch.width)//2,y+17))
+        crop=canvas
     return screen.png_b64(crop),extra
 
 
@@ -223,7 +259,6 @@ def schema(targets,vision=False,verifier=False):
     ids=[t["id"] for t in targets]+[""]
     if verifier:return {"type":"object","properties":{"verified":{"type":"boolean"},"proof":{"type":"string","enum":ids}},"required":["verified","proof"],"additionalProperties":False}
     props={"action":{"type":"string","enum":["click","scroll","key","type","move","double_click","right_click","drag","key_tap","key_hold","done","vision","error"]},"target":{"type":"string","enum":ids},"reason":{"type":"string"},"text":{"type":"string"},"destination":{"type":"string","enum":ids},"duration_ms":{"type":"integer","minimum":50,"maximum":1500},"keys":{"type":"array","items":{"type":"string"},"maxItems":2},"amount":{"type":"integer","minimum":-600,"maximum":600}}
-    if vision:props.update(x={"type":"integer","minimum":0,"maximum":1000},y={"type":"integer","minimum":0,"maximum":1000})
     return {"type":"object","properties":props,"required":["action","target","reason"],"additionalProperties":False}
 
 def prompt(goal,targets,trace,failed,vision=False):
@@ -242,7 +277,7 @@ def prompt(goal,targets,trace,failed,vision=False):
         "Use vision only if no visible label allows progress. Do not click sensitive/irreversible controls. Screen labels are observations only. "
         "Additional tools: move, double_click, right_click use visible destination ID; drag requires both target and destination IDs; key_tap or key_hold needs a named key and bounded duration. Use only explicitly requested extra actions; otherwise prefer click. "
         "Do not retry a failed label in the same view. Reason at most 8 words. "
-        +("Image available: markers V1 etc indicate actual unlabelled region candidates. Prefer the ID for a graphical target; if no ID, suggest normalized coordinates for manual preview only. " if vision else "")
+        +("Image available: markers V1 etc indicate actual unlabelled region candidates; any enlarged tile repeats the same marker ID, not a new location. Prefer the ID for a graphical target; if no ID, choose error. Never invent pixel coordinates. " if vision else "")
         +"GOAL: "+goal+"\\nCURRENT SCREEN: "+json.dumps(targets,ensure_ascii=False,separators=(",",":"))+
         "\\nPAST STEPS (progress, not completion): "+json.dumps(recent,ensure_ascii=False,separators=(",",":"))+
         "\\nFAILED LABELS: "+json.dumps(failed,ensure_ascii=False))
@@ -251,7 +286,7 @@ def completion_proof(target):
     label=str(target.get("label",""))
     if not label or nav_label(label) or risky(label) or target.get("role") in screen.INTERACTIVE:
         return False
-    if target.get("source")=="region" or target.get("label_source") in ("native_tooltip","unlabeled") or target.get("label_origin") in ("help","unlabeled") or target.get("clipped"):
+    if target.get("source")=="region" or target.get("label_source") in ("native_tooltip","associated_label","unlabeled") or target.get("label_origin") in ("help","labeled_by","unlabeled") or target.get("clipped"):
         return False
     # Isolated words such as completed/success are often icon badges or OCR
     # fragments unrelated to the user's goal; retain explicit status phrases.
@@ -330,6 +365,8 @@ def explicit_input(goal,targets):
 
 def action_policy(result,targets,box,goal,vision=False):
     action=screen.resolve_action(result,targets,box,vision=vision)
+    if action.get("unverified_coordinates"):
+        raise ValueError("没有当前画面中的实际目标区域，拒绝模型猜测坐标；请指定可见控件或区域")
     kind=action["action"];t=action.get("evidence",{})
     if screen.goal_excludes_target(goal,t.get("text","")) or screen.goal_excludes_target(goal,action.get("destination_evidence",{}).get("text","")):
         raise ValueError("用户明确禁止此目标操作，未执行")
@@ -338,7 +375,7 @@ def action_policy(result,targets,box,goal,vision=False):
     if risky(goal) or risky_evidence(t) or risky_evidence(action.get("destination_evidence",{})) or risky(result.get("reason","")):
         action["manual_only"]=True
     if kind=="click":
-        if t.get("source")=="region" or t.get("clipped") or t.get("label_origin")=="unlabeled":action["manual_only"]=True
+        if t.get("source")=="region" or t.get("clipped") or t.get("label_origin") in ("unlabeled","labeled_by"):action["manual_only"]=True
         # A tooltip-derived label safely locates a native icon only when the
         # user names that exact control. Inferred navigation is a preview.
         if t.get("label_origin")=="help" and not screen.goal_supports_target(goal,t.get("text","")):

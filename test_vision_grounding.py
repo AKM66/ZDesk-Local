@@ -1,5 +1,5 @@
 """Local screen grounding and safety tests, all synthetic observations."""
-import json
+import base64,io,json
 import unittest
 from unittest.mock import Mock,patch
 from PIL import Image,ImageDraw
@@ -81,4 +81,52 @@ class VisionGrounding(unittest.TestCase):
         new=old.copy();ImageDraw.Draw(new).rectangle((10,10,28,28),fill="white")
         a={"action":"click","x":50,"y":50,"evidence":{"rect":(0,0,100,100)}}
         self.assertFalse(s.screen_still_matches(old,new,a))
+    def test_thin_borderless_icons_at_high_dpi(self):
+        im=Image.new("RGB",(2560,1440),"#1f2937");d=ImageDraw.Draw(im)
+        d.rectangle((0,0,2560,90),fill="#243447")
+        d.line((96,20,96,58),fill="#e9f0ff",width=3);d.line((77,39,115,39),fill="#e9f0ff",width=3)
+        d.ellipse((420,19,454,53),outline="#baf8cf",width=3);d.line((449,48,463,62),fill="#baf8cf",width=3)
+        d.rectangle((1770,1335,1808,1373),outline="#e7c477",width=3);d.line((1778,1354,1800,1354),fill="#e7c477",width=3)
+        rects=s.glyph_regions(im)
+        for x,y in ((96,39),(440,40),(1789,1354)):
+            self.assertTrue(any(a<=x<=c and b<=y<=d for a,b,c,d in rects))
+        box=(0,0,*im.size);encoded,regions=v.mark_regions(im,box,[],limit=12)
+        enlarged=Image.open(io.BytesIO(base64.b64decode(encoded)))
+        self.assertGreater(enlarged.height,540)  # actual context map plus detail tiles
+        self.assertLessEqual(max(enlarged.size),960)
+        for x,y in ((96,39),(440,40),(1789,1354)):
+            self.assertTrue(any(r["rect"][0]<=x<=r["rect"][2] and r["rect"][1]<=y<=r["rect"][3] for r in regions))
+        for r in regions:
+            self.assertTrue(v.action_policy({"action":"click","target":r["id"]},regions,box,"click icon",True)["manual_only"])
+    def test_visual_policy_rejects_invented_coordinates(self):
+        with self.assertRaisesRegex(ValueError,"实际目标区域"):
+            v.action_policy({"action":"click","x":500,"y":500},[],BOX,"click icon",True)
+        self.assertNotIn("x",v.schema([],vision=True)["properties"])
+        self.assertNotIn("y",v.schema([],vision=True)["properties"])
+    def test_anonymous_icon_context_must_not_change(self):
+        old=Image.new("RGB",(500,300),"black")
+        d=ImageDraw.Draw(old);d.ellipse((200,100,230,130),outline="white",width=3)
+        action={"action":"click","x":215,"y":115,"evidence":{"source":"region","rect":(195,95,235,135)}}
+        near=old.copy();ImageDraw.Draw(near).rectangle((155,95,185,135),fill="white")
+        self.assertFalse(s.screen_still_matches(old,near,action))
+        distant=old.copy();ImageDraw.Draw(distant).rectangle((400,225,470,280),fill="white")
+        self.assertTrue(s.screen_still_matches(old,distant,action))
+    def test_tile_ocr_overlap_and_cut_boundary_filter(self):
+        im=Image.new("RGB",(800,600),"black")
+        tiles=s.ocr_tiles(im.size)
+        self.assertEqual(len(tiles),4)
+        self.assertTrue(all(a<=400<=c and b<=300<=d for a,b,c,d in tiles))
+        chunk={"ocr":[{"text":"edge","role":"word","rect":[0,0,60,30],"line_id":1}]}
+        with patch.object(s,"candidate_regions",return_value=[]),patch.object(s,"probe",return_value=chunk) as probe:
+            rows=s.region_ocr(im)
+            self.assertEqual(probe.call_count,4)
+        self.assertEqual(len(rows),1)
+        self.assertEqual(rows[0]["rect"],[0,0,30,15])
+    def test_accessibility_associated_label_is_preview_only(self):
+        t=s.make_targets({"uia":[{"text":"Play","label_origin":"labeled_by","native_name":"","role":"Button",
+                                  "class_name":"CustomPlay","rect":[100,100,140,140],"runtime_id":[1,2],"invokable":True}]},BOX)[0]
+        self.assertEqual(t["label_origin"],"labeled_by")
+        self.assertEqual(t["class_name"],"CustomPlay")
+        self.assertTrue(v.action_policy({"action":"click","target":t["id"]},[t],BOX,"click Play")["manual_only"])
+        self.assertEqual(v.visible([t],"click Play")[0]["label_source"],"associated_label")
 if __name__=="__main__":unittest.main()

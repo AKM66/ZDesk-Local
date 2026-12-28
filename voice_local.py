@@ -2,7 +2,6 @@
 import file_permissions as permissions
 import ptt_local
 import array
-import math
 import base64
 import json
 import os
@@ -154,6 +153,7 @@ class VoiceBackend:
         self._neural=None
         self._inbox=None
         self._reader=None
+        self._neural_kind=None
         self._worker_pid=None
         self._worker_handle=None
         self._idle_seconds=max(.05,float(idle_seconds))
@@ -210,11 +210,12 @@ class VoiceBackend:
                     try:pipe.close()
                     except (OSError,ValueError):pass
 
-    def _wait_audio_release(self,kind,generation,cancelled):
+    def _wait_audio_release(self,kind,generation,cancelled,released=None):
         deadline=time.monotonic()+7
         while True:
             with self._lock:
                 self._check(generation,cancelled)
+                if released is not None and released.is_set():return False
                 while self._retired and self._retired[0]["done"].is_set():
                     ticket=self._retired.pop(0)
                     if not ticket.get("exited"):self._retirement_failed=True
@@ -225,7 +226,7 @@ class VoiceBackend:
                     raise RuntimeError("上次语音工作进程未确认退出，已停止重新打开音频设备")
                 pending=bool(self._retired)
                 tail=max(0,self._listen_after-time.monotonic()) if kind=="recognize" else 0
-            if not pending and tail<=0:return
+            if not pending and tail<=0:return True
             if time.monotonic()>=deadline:
                 raise RuntimeError("等待上次语音释放设备超时，未重新打开音频")
             time.sleep(min(.04,tail) if not pending and tail else .04)
@@ -240,6 +241,8 @@ class VoiceBackend:
         if p is None or (expected is not None and p is not expected):return
         self._clear_idle_locked()
         reader,handle=self._reader,self._worker_handle
+        had_playback=self._neural_kind=="speak"
+        self._neural_kind=None
         self._neural=self._inbox=self._reader=None
         self._worker_pid=self._worker_handle=None
         if self._process is p:self._process=None
@@ -251,9 +254,8 @@ class VoiceBackend:
         if p.poll() is None:
             try:p.kill()
             except OSError:pass
-        # A ready-but-idle model owns no audio; an active turn may have
-        # started playback. Conservatively extend the re-listen guard.
-        ticket={"done":threading.Event(),"audio":True,"exited":False}
+        # Only a potentially playing worker needs the extra acoustic tail.
+        ticket={"done":threading.Event(),"audio":had_playback,"exited":False}
         self._retired.append(ticket)
         threading.Thread(target=self._reap,args=(p,reader,handle,ticket),daemon=True).start()
 
@@ -262,7 +264,8 @@ class VoiceBackend:
         def expire():
             with self._lock:
                 if self._idle_timer is timer and self._process is None and self._neural is p:
-                    self._drop_neural_locked(p)
+                    if self._serial.locked():self._schedule_idle_locked(p)
+                    else:self._drop_neural_locked(p)
         timer=threading.Timer(self._idle_seconds,expire)
         self._idle_timer=timer
         timer.daemon=True
@@ -284,6 +287,21 @@ class VoiceBackend:
         """End the voice session, including any cached process; can re-enable."""
         with self._lock:
             self._cancel_locked()
+            self._failed_neural.clear()
+
+    def finish_turn(self):
+        """A successfully completed PTT turn may retain only idle models.
+
+        No microphone/stream is owned by an idle worker. If capture, decode
+        or playback is still in progress, fail closed exactly like stop().
+        """
+        with self._lock:
+            if self._disposed or self._retirement_failed or self._process is not None or self._serial.locked():
+                self._cancel_locked()
+            else:
+                self._generation+=1
+                if self._neural is not None and self._neural.poll() is None:
+                    self._schedule_idle_locked(self._neural)
             self._failed_neural.clear()
 
     def dispose(self):
@@ -358,6 +376,7 @@ class VoiceBackend:
             if fresh:p,inbox=self._start_locked(command)
             else:p,inbox=self._neural,self._inbox
             self._process=p
+            self._neural_kind=kind
             self._request_id+=1
             request_id=self._request_id
         succeeded=False
@@ -392,12 +411,13 @@ class VoiceBackend:
                 if self._process is p:self._process=None
                 if self._neural is p:
                     if succeeded and generation==self._generation and not self._disposed:
+                        self._neural_kind=None
                         self._schedule_idle_locked(p)
                     else:self._drop_neural_locked(p)
 
-    def call(self,kind,text="",cancelled=lambda:False,timeout=30):
+    def call(self,kind,text="",cancelled=lambda:False,timeout=30,expected_generation=None):
         with self._lock:
-            generation=self._generation
+            generation=self._generation if expected_generation is None else expected_generation
             self._check(generation,cancelled)
         # A newly enabled mic may need to wait for the terminated prior turn.
         while not self._serial.acquire(timeout=.08):
@@ -445,20 +465,29 @@ class VoiceBackend:
             with self._lock:self._check(generation,cancelled)
             if released.is_set():return {"text":"","listen_outcome":"silence"}
         try:
-            self._wait_audio_release("recognize",generation,cancelled)
+            if not self._wait_audio_release("recognize",generation,cancelled,released):
+                return {"text":"","listen_outcome":"silence","ptt":True}
             def aborted():
                 with self._lock:return self._disposed or generation!=self._generation or cancelled()
             pcm,status=ptt_local.capture_pcm(released,aborted,ready)
             with self._lock:self._check(generation,cancelled)
         finally:self._serial.release()
         if status!="speech" or not pcm:return {"text":"","listen_outcome":status}
+        if not isinstance(pcm,bytes) or len(pcm)>ptt_local.MAX_BYTES or len(pcm)%2:
+            return {"text":"","listen_outcome":"unclear","ptt":True}
         samples=array.array("h",pcm)
-        # Do not send silence or very short presses into a generative decoder.
-        if len(samples)<ptt_local.RATE//8 or math.sqrt(sum(x*x for x in samples)/len(samples))<65:
-            return {"text":"","listen_outcome":"silence"}
+        if not has_pcm_activity(samples):
+            return {"text":"","listen_outcome":"silence","ptt":True}
         encoded=base64.b64encode(pcm).decode("ascii")
-        result=self.call("transcribe_pcm",encoded,cancelled,timeout=35)
-        result["speech_seconds"]=len(samples)/ptt_local.RATE
+        # The generation belongs to the captured buffer; a cancel between
+        # releasing the device and obtaining the decode lock must discard it.
+        result=self.call("transcribe_pcm",encoded,cancelled,timeout=35,expected_generation=generation)
+        with self._lock:self._check(generation,cancelled)
+        result["captured_seconds"]=len(samples)/ptt_local.RATE
+        result.setdefault("speech_seconds",result["captured_seconds"])
+        result["ptt"]=True
+        if not result.get("text") and not result.get("listen_outcome"):
+            result["listen_outcome"]="unclear"
         return result
     def recognize(self,cancelled=lambda:False):
         return self.call("recognize",cancelled=cancelled,timeout=25)
@@ -468,6 +497,19 @@ class VoiceBackend:
     def neural_selftest(self,cancelled=lambda:False):
         """Memory-only real engine roundtrip, never native microphone/playback."""
         return self.call("selftest",cancelled=cancelled,timeout=45)
+
+
+def has_pcm_activity(samples):
+    """Reject silence/impulses without losing a short phrase in a long hold."""
+    if len(samples)<ptt_local.RATE//8:return False
+    active=0
+    window=ptt_local.RATE//50
+    for i in range(0,len(samples)-window+1,window):
+        chunk=samples[i:i+window]
+        if sum(x*x for x in chunk)>=window*65*65:
+            active+=1
+            if active>=3:return True
+    return False
 
 
 def speech_text(text):
@@ -518,6 +560,8 @@ def decision(result,route):
     except (ValueError,TypeError):conf=0
     if stop:
         return ("stop" if conf>=0.30 else "review"),text
+    if result.get("ptt"):
+        return "review",text
     if route(text)=="action":
         threshold=0.50 if result.get("grammar")=="command" else 0.60
         return ("submit" if conf>=threshold else "review"),text
