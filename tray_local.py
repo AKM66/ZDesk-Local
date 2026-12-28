@@ -135,6 +135,7 @@ class TrayIcon:
             self.events.put(("reveal",True));return
         try:
             AppendMenu(menu,0,1,"打开 ZDesk")
+            AppendMenu(menu,0,3,"设置…")
             AppendMenu(menu,0x800,0,None)
             AppendMenu(menu,0,2,"退出 ZDesk")
             pos=w.POINT()
@@ -144,6 +145,7 @@ class TrayIcon:
             PostMessage(hwnd,WM_NULL,0,0)
             if choice==1:self.events.put(("reveal",True))
             elif choice==2:self.events.put(("quit",True))
+            elif choice==3:self.events.put(("settings",True))
         finally:DestroyMenu(menu)
 
     def run(self):

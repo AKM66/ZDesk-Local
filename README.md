@@ -143,3 +143,7 @@ start-ollama.cmd 只是手动启动本地模型服务的诊断入口，不需要
 `python -m PyInstaller --onefile --windowed --name ZDesk --add-data "screen_probe.ps1;." --add-data "voice_probe.ps1;." --add-data "voice_neural_worker.py;." agent.py`
 
 旧版源代码可通过 Git 提交 `55befbf` 查看或恢复。不要覆盖模型文件或自行删除旧版。
+
+### 浮窗位置与配色
+
+右键 Windows 通知区域 ZDesk 图标 → 设置。输入 X / Y（屏幕左上角为 0, 0），选择主体背景和强调色，点击应用；超出范围时自动限制在主屏幕内，展开面板或分辨率变化也会重新限制。拖动结束后记住位置。恢复默认可回到默认深色玻璃样式。配置存于安装目录的 .zdesk-state/appearance.json，不写入 C 盘应用数据。
