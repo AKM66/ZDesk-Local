@@ -6,7 +6,7 @@ import file_permissions as permissions
 
 MAX_BYTES=256*1024
 EVENTS=permissions.state_root()/"logs"/"events.jsonl"
-SAFE={"planning","observing","executing","verifying","waiting","replanning","pausing","paused","verified","unverified","failed","blocked","cancelled"}
+SAFE={"planning","observing","executing","verifying","waiting","replanning","pausing","paused","verified","unverified","failed","blocked","awaiting_input","draft_ready","cancelled"}
 
 def _plain(path,folder=False):
     if not path.exists() and not path.is_symlink():return

@@ -4,6 +4,7 @@ import tkinter as tk
 from tkinter import messagebox, scrolledtext, ttk
 from PIL import ImageGrab
 import recipe_local
+import wechat_message_local as wechat_message
 
 ctypes.windll.user32.SetProcessDPIAware()
 USER = ctypes.windll.user32
@@ -637,6 +638,7 @@ def compact_history(a):
     return {key:a[key] for key in ("action","x","y","to_x","to_y","target","destination","text","keys","amount","duration_ms","state_op","desired_state") if key in a}
 
 def unified_route(goal):
+    if wechat_message.parse(goal) is not None:return "action"
     if cross_app_local.is_resume_request(goal):return "action"
     if status_agent.requested(goal):return "action"
     if cross_app_local.contains_request(goal):return "action"
@@ -945,6 +947,7 @@ class App:
         if self.chat_busy:return
         if not messagebox.askyesno("ZDesk 本地数据权限","是否清除安装目录中的 ZDesk 对话、偏好、任务上下文和学习记录？\n实际目录："+str(permissions.STATE)+"\n不会触碰旧 C 盘记录。",icon="warning",default=messagebox.NO,parent=self.root):return
         self.chat_history.clear()
+        self.pending_wechat=None
         try:
             memory_local.clear();memory_local.clear_preferences();visual_agent.clear()
             if getattr(self,"task_context",None) is not None:self.task_context.clear()
@@ -1051,6 +1054,20 @@ class App:
         if view_screen and status_agent.requested(goal):
             self.start(True);return
         if not view_screen:
+            # Communication is a typed task, not a generic tool-chain guess.
+            request=wechat_message.parse(goal)
+            pending=getattr(self,"pending_wechat",None)
+            if pending is not None:
+                if wechat_message.is_cancel(goal):
+                    self.pending_wechat=None;self.goal.delete("1.0","end")
+                    self.chat_append("你："+goal+"\n","user")
+                    self.chat_append("桌助：已取消待补充的微信消息，没有发送。\n\n","assistant")
+                    if getattr(self,"task_progress",None):self.ui.task_update(None)
+                    self.log("已取消微信消息草稿。");return
+                if request is None:request=wechat_message.reply(pending,goal)
+                self.pending_wechat=None
+            if request is not None:
+                self.start(True,communication=request);return
             direct_answer=self.context_answer(goal)
             if direct_answer is not None:
                 self.goal.delete("1.0","end")
@@ -1267,13 +1284,15 @@ class App:
         def run():
             with permissions.using(grant):target(*args)
         threading.Thread(target=run,daemon=True).start()
-    def start(self,automatic=False):
+    def start(self,automatic=False,communication=None):
         goal=self.goal.get("1.0","end").strip()
         if not goal or len(goal)>2000:
             self.log("请输入 1 到 2000 字的任务。")
             return
-        resume_cross=automatic and cross_app_local.is_resume_request(goal)
-        if automatic and not resume_cross:
+        if automatic and communication is None:communication=wechat_message.parse(goal)
+        self.pending_wechat=None
+        resume_cross=automatic and communication is None and cross_app_local.is_resume_request(goal)
+        if automatic and not resume_cross and communication is None:
             goal=self.resolve_goal(goal)
             if goal is None:return
         resume_token=getattr(self,"cross_checkpoint",None) if resume_cross else None
@@ -1290,22 +1309,22 @@ class App:
         self.file_grant=None
         self.automatic=automatic
         self.resume_auto=False
-        self.general_goal=general_local.compile_goal(goal) if automatic else None
-        self.visual_goal=visual_agent.request(goal) if automatic else None
+        self.general_goal=general_local.compile_goal(goal) if automatic and communication is None else None
+        self.visual_goal=visual_agent.request(goal) if automatic and communication is None else None
         if self.general_goal and self.general_goal.kind in ("app_read","app_visual"):
             self.visual_goal="打开"+self.general_goal.app+"，"+self.general_goal.subject
         if self.general_goal and self.general_goal.kind=="current_visual" and self.visual_goal is None and not (app_actions.browser_request(goal) or app_actions.code_request(goal) or adaptive_agent.compile_scope(goal) or workflow_local.compile_request(goal)):
             self.visual_goal=self.general_goal.subject
         # Existing explicitly decomposable tool chains can use their direct
         # executor instead of forcing a visual model to click an unrelated window.
-        if automatic:
+        if automatic and communication is None:
             direct_chain=agent_core.tool_chain(goal)
             if direct_chain and len(direct_chain)>1:
                 self.visual_goal=None
                 if self.general_goal and self.general_goal.kind in ("app_read","app_visual","current_visual"):self.general_goal=None
         self.visual_session=None;self.visual_launch=None
         self.target_recovery=None;self.capture_retries=0;self.launch_focus_attempted=False
-        self.steps=tasks.parse_steps(tasks.command_text(goal)) if automatic and self.visual_goal is None else None
+        self.steps=tasks.parse_steps(tasks.command_text(goal)) if automatic and communication is None and self.visual_goal is None else None
         self.step_index=0
         self.open_app=None
         self.expected_pid=None
@@ -1330,6 +1349,13 @@ class App:
         self.preview.config(image="",text="识屏预览将在这里显示")
         self.fill_picker([])
         general=self.general_goal
+        if communication is not None:
+            self.visual_goal=None;self.automatic=False
+            if communication.error:
+                self.finish(communication.error,outcome="awaiting_input");return
+            self.pending_wechat=wechat_message.pending(communication)
+            self.log("已识别微信消息任务；未执行发送。")
+            threading.Thread(target=self.wechat_message_worker,args=(self.generation,communication),daemon=True).start();return
         if resume_cross:
             self.visual_goal=None;self.automatic=False
             if resume_disk:
@@ -2112,6 +2138,27 @@ class App:
             self.root.after(0,self.system_finished,generation,result)
         except Exception as exc:
             self.root.after(0,self.system_finished,generation,"操作未完成："+str(exc))
+    def wechat_message_worker(self,generation,request):
+        """Open explicit app, clarify missing text, prepare a user-reviewed draft.
+        No external communication, clipboard write or blind GUI input occurs.
+        """
+        cancelled=lambda:generation!=self.generation
+        receipt=""
+        if request.launch and not cancelled():
+            try:
+                self.root.after(0,self.progress,generation,"打开用户明确指定的微信")
+                receipt=launch_system(tasks.direct_request("打开微信"),cancelled)
+            except (OSError,RuntimeError,ValueError,subprocess.SubprocessError) as exc:
+                receipt="微信启动请求未成功："+str(exc)
+        if cancelled():return
+        if request.body is None:
+            result=wechat_message.question(request,receipt)
+            self.root.after(0,self.system_finished,generation,result,"","awaiting_input")
+        else:
+            # A displayed exact body is a draft, not evidence of typing it
+            # into a third-party chat and certainly not proof of sending.
+            result=wechat_message.preview(request,receipt,"尚无可独立核验的微信聊天收件人和输入框，未向微信写入正文")
+            self.root.after(0,self.system_finished,generation,result,"","draft_ready")
     def system_finished(self,generation,result,metrics="",outcome=None):
         if generation!=self.generation:return
         self.task_perf=metrics
@@ -2225,6 +2272,7 @@ class App:
         self.file_grant=None
         user_stop=str(message).startswith(("已停止。","已通过 F8 停止","已通过 Esc 停止","已通过快捷键停止"))
         if user_stop:
+            self.pending_wechat=None
             self.cross_checkpoint=None
             durable=getattr(self,"durable_resume",None)
             if durable:

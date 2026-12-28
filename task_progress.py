@@ -23,6 +23,8 @@ OUTCOME_LABELS = {
     "unverified": "执行结束 · 未核验结果",
     "failed": "执行失败",
     "blocked": "任务受阻",
+    "awaiting_input": "等待补充信息",
+    "draft_ready": "消息预览 · 未发送",
     "cancelled": "已取消 · 不会再派发步骤",
 }
 TERMINAL = frozenset(OUTCOME_LABELS)
