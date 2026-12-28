@@ -76,7 +76,6 @@ class Overlay:
         self.shortcut=False
         self.tray_ready=False
         self.user_hidden=False
-        self.drag=None
         self.reply=""
         self.hud_visible=False
         self.hud=None
@@ -102,9 +101,6 @@ class Overlay:
         self.canvas.pack(fill="both",expand=True)
         self.body=tk.Frame(self.canvas,bg=self.color(BG),bd=0)
         self.canvas.bind("<Configure>",self.draw)
-        self.canvas.bind("<ButtonPress-1>",self.drag_start)
-        self.canvas.bind("<B1-Motion>",self.drag_move)
-        self.canvas.bind("<ButtonRelease-1>",self.drag_end)
         self.make_header()
         self.make_composer()
         self.make_status()
@@ -241,8 +237,6 @@ class Overlay:
         self.history_btn=self.button(r,"对话",lambda:self.toggle("history"));self.history_btn._hint="对话记录";self.history_btn.pack(side="right")
         self.model_btn=self.button(r,"切换本地模型",self.model_settings,icon="model");self.model_btn.pack(side="right")
         self.pulse_index=0;self.root.after(450,self.pulse_status)
-        for item in (r,mark,name):
-            item.bind("<ButtonPress-1>",self.drag_start);item.bind("<B1-Motion>",self.drag_move);item.bind("<ButtonRelease-1>",self.drag_end)
     def pulse_status(self):
         try:
             pulse=(self.color("#72b2e0"),self.color("#8ad5ff"),self.color("#d7f6ff"),self.color("#8ad5ff"))
@@ -427,6 +421,8 @@ class Overlay:
         a.preview.pack(fill="both",expand=True)
     def draw(self,event=None):
         w=max(2,self.canvas.winfo_width());h=max(2,self.canvas.winfo_height())
+        # Before Tk has mapped the first frame, defer drawing to Configure.
+        if w<20 or h<20:return
         if (w,h)==getattr(self,"draw_size",None):return
         self.draw_size=(w,h)
         im=Image.new("RGB",(w,h),KEY);d=ImageDraw.Draw(im)
@@ -467,13 +463,6 @@ class Overlay:
         self.icon_state(self.more_btn,mode=="details")
         x=max(0,self.root.winfo_x());y=max(0,min(self.root.winfo_y(),self.root.winfo_screenheight()-height))
         self.place_overlay(x,y,height)
-    def drag_start(self,event):
-        self.drag=(event.x_root-self.root.winfo_x(),event.y_root-self.root.winfo_y())
-    def drag_move(self,event):
-        if not self.drag:return
-        x=max(0,min(self.root.winfo_screenwidth()-self.width,event.x_root-self.drag[0]))
-        y=max(0,min(self.root.winfo_screenheight()-self.root.winfo_height(),event.y_root-self.drag[1]))
-        self.place_overlay(x,y,self.root.winfo_height())
     def place_overlay(self,x,y,height=None):
         root=self.root;sw=max(1,root.winfo_screenwidth());sh=max(1,root.winfo_screenheight())
         self.width=max(1,min(self.px(510),sw))
@@ -491,17 +480,6 @@ class Overlay:
                 self.place_overlay(self.root.winfo_x(),self.root.winfo_y(),target)
             self.root.after(1000,self.check_screen_bounds)
         except tk.TclError:pass
-    def drag_end(self,event=None):
-        if not self.drag:return
-        self.drag=None
-        self.root.update_idletasks()
-        x,y=appearance.clamp_position(self.root.winfo_x(),self.root.winfo_y(),self.width,
-                    self.height,self.root.winfo_screenwidth(),self.root.winfo_screenheight())
-        current=self.appearance
-        changed=appearance.Appearance(x,y,current.background,current.accent)
-        if changed!=current:
-            try:self.appearance=appearance.save(changed)
-            except (OSError,ValueError) as exc:self.app.log("位置未保存："+str(exc))
     def apply_appearance(self,settings):
         old=self.palette;self.appearance=settings;self.palette=appearance.Palette(settings)
         # All app-owned widgets, never other applications. Map each option from

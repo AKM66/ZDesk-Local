@@ -81,4 +81,39 @@ class AppearanceTests(unittest.TestCase):
                     self.assertEqual(overlay.body.cget("bg"),a.DEFAULT_BG)
                     self.assertEqual(a.load(path).accent,a.DEFAULT_ACCENT)
                 finally:root.destroy()
+    def test_mouse_drag_does_not_move_or_save_position(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path=Path(tmp)/"appearance.json"
+            root=tk.Tk();root.withdraw()
+            with patch.object(a,"config_path",return_value=path),patch.object(ui,"GlobalHotkey"),patch.object(ui,"TrayIcon"):
+                try:
+                    overlay=ui.Overlay(MagicMock(),root)
+                    root.deiconify();root.update_idletasks()
+                    before=(root.winfo_x(),root.winfo_y())
+                    # Both canvas and all header children must have no move binding.
+                    for widget in (overlay.canvas,overlay.mark,overlay.mark.master,*[w for w in overlay.mark.master.winfo_children() if isinstance(w,tk.Label)]):
+                        self.assertFalse(widget.bind("<B1-Motion>"))
+                        widget.event_generate("<ButtonPress-1>",x=5,y=5)
+                        widget.event_generate("<B1-Motion>",x=100,y=100)
+                        widget.event_generate("<ButtonRelease-1>",x=100,y=100)
+                    root.update_idletasks()
+                    self.assertEqual((root.winfo_x(),root.winfo_y()),before)
+                    self.assertFalse(path.exists())
+                    # Explicit settings is still the supported position write path.
+                    overlay.appearance_settings()
+                    win=overlay.settings_window
+                    def walk(w):
+                        for child in w.winfo_children():
+                            yield child
+                            yield from walk(child)
+                    controls=list(walk(win))
+                    xs,ys=[w for w in controls if isinstance(w,ttk.Spinbox)]
+                    xs.delete(0,"end");xs.insert(0,"123")
+                    ys.delete(0,"end");ys.insert(0,"87")
+                    next(w for w in controls if isinstance(w,ttk.Button) and w.cget("text")=="应用").invoke()
+                    root.update_idletasks()
+                    self.assertIsNone(overlay.settings_window, [w.cget("text") for w in controls if isinstance(w,tk.Label)] if overlay.settings_window else "")
+                    self.assertEqual((root.winfo_x(),root.winfo_y()),(123,87),repr(a.load(path)))
+                    self.assertEqual((a.load(path).x,a.load(path).y),(123,87))
+                finally:root.destroy()
 if __name__=="__main__":unittest.main()
