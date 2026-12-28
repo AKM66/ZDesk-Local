@@ -35,21 +35,26 @@ def run(seed,store):
         targets,errs,dt=screen.inspect_frame(0,img,box)
         state=s.state(targets,"new actual fixture screen")
         evidence=v.visible(targets,GOAL)
-        result=v.lookup(s.hints,state,targets,s.failed) or agent.ask_visual_choice(GOAL,evidence,s.trace,[])
+        candidate=v.completion_candidate(GOAL,evidence)
+        result=({"action":"done","target":candidate["id"],"reason":"directly named positive terminal observation"} if candidate and s.dispatched else None) or s.cached_choice(state,targets) or agent.ask_visual_choice(GOAL,evidence,s.trace,s.failure_labels())
         if result.get("action") in ("vision","error"):
             targets,_,_=screen.augment_regions(img,box,targets)
             evidence=v.visible(targets,GOAL)
             enc,_=screen.vision_image(img,box,limit=960)
             result=agent.ask_visual_choice(GOAL,evidence,s.trace,[],image=enc)
-        print(index,round(dt,2),[x["label"] for x in evidence],result,flush=True)
+        print(index,round(dt,2),[x["label"] for x in evidence],{k:x for k,x in result.items() if not k.startswith("_")},flush=True)
         if wanted is None:
             assert result.get("action")=="done",result
             proof=next(x for x in evidence if x["id"]==result["target"])
             assert v.completion_proof(proof),proof
-            verified=agent.ask_visual_choice(GOAL,evidence,(),(),proof=proof["id"])
-            print("PROOF",proof,verified,flush=True)
-            assert verified=={"verified":True,"proof":proof["id"]},verified
-            learned=s.done()
+            fresh,_regions,_=build(index,seed)
+            fresh_targets,_,_=screen.inspect_frame(0,fresh,box)
+            fresh_proof=v.fresh_completion_proof(proof,targets,fresh_targets)
+            assert fresh_proof
+            verified={"verified":True,"proof":fresh_proof["id"]} if v.strict_terminal_match(GOAL,fresh_proof) else agent.ask_visual_choice(GOAL,v.visible(fresh_targets,GOAL),(),(),proof=fresh_proof["id"])
+            print("PROOF",fresh_proof,verified,flush=True)
+            assert verified=={"verified":True,"proof":fresh_proof["id"]},verified
+            learned=s.done(verified=True)
             print("PASS",round(time.perf_counter()-began,2),"seconds, cached",s.cached,"learned",learned,flush=True)
             return s.cached
         assert result["action"]=="click",result
@@ -63,4 +68,4 @@ if __name__=="__main__":
     with tempfile.TemporaryDirectory() as d:
         store=Path(d)/"skills.json"
         assert run(args.seed,store)==0
-        assert run(args.seed+100,store)==4
+        assert run(args.seed+100,store)==2  # start/finish require fresh planning

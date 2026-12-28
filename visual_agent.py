@@ -2,11 +2,13 @@
 import file_permissions as permissions
 import hashlib, json, os, re, tempfile, time
 from pathlib import Path
-from PIL import Image, ImageDraw
+from PIL import Image, ImageDraw, ImageFont
 import screen_local as screen
 import task_local as tasks
 import status_agent
 import input_controls
+import visual_memory_local as skill_memory
+import icon_local
 from mission_local import AI_CONTROL
 
 ROOT=permissions.state_root()
@@ -74,6 +76,7 @@ def state_key(targets):
     # of a native control is not another control.
     labels={}
     for t in targets:
+        if not screen.trustworthy_observation(t):continue
         label=canonical(t.get("text",""))
         if not label:continue
         # Wall clocks, frame-rate counters and bare countdowns are changing
@@ -98,7 +101,7 @@ def state_key(targets):
     # accessibility role/ID and states in the hash, never field values or raw pixels.
     anonymous=[]
     for t in targets:
-        if t.get("source")!="uia" or t.get("clipped"):continue
+        if t.get("source")!="uia" or not screen.trustworthy_observation(t):continue
         states=tuple(str(t.get(k,"")) for k in ("selected","toggle_state","expand_state"))
         scroll=round(t["scroll_v_percent"],1) if t.get("scroll_vertical") else None
         if (not t.get("text") and any(states)) or scroll is not None:
@@ -107,8 +110,8 @@ def state_key(targets):
     return _hash([entries,sorted(anonymous)]) if anonymous else _hash(entries)
 
 def _has_observation(targets):
-    return any(canonical(t.get("text","")) or t.get("source")=="uia" and (
-        t.get("focused") or t.get("scroll_vertical") or any(k in t for k in ("selected","toggle_state","expand_state"))) for t in targets)
+    return any(screen.trustworthy_observation(t) and (canonical(t.get("text","")) or t.get("source")=="uia" and (
+        t.get("focused") or t.get("scroll_vertical") or any(k in t for k in ("selected","toggle_state","expand_state")))) for t in targets)
 
 def _focus_snapshot(targets):
     # Ephemeral focused state supports keyboard/edit input evidence without
@@ -117,35 +120,21 @@ def _focus_snapshot(targets):
     focused=[t for t in targets if t.get("source")=="uia" and t.get("focused")]
     return _hash(sorted((canonical(t.get("text","")),str(t.get("role","")),str(t.get("runtime_id","") or t.get("automation_id","")),bool(t.get("editable") and t.get("value_known")),str(t.get("value","")) if t.get("editable") and t.get("value_known") else "") for t in focused))
 
-def identity(app,goal):return _hash([app.casefold(),canonical(goal)])
-
-def _load(path):
-    try:
-        if path.stat().st_size>128000:return {}
-        value=json.loads(path.read_text(encoding="utf-8"))
-        return value if isinstance(value,dict) else {}
-    except (OSError,ValueError,TypeError):return {}
-
 def load(app,goal,path=STORE):
-    value=_load(Path(path)).get(identity(app,goal),[])
-    return [v for v in value if isinstance(v,dict) and nav_label(v.get("label","")) and isinstance(v.get("state"),str) and len(v["state"])==64][:MAX_STEPS] if isinstance(value,list) else []
+    if risky(goal):return []
+    return skill_memory.load(app,goal,path,nav_label=nav_label)
 
-def remember(app,goal,trace,path=STORE):
-    if not app or risky(goal) or not trace:return False
-    if any(not nav_label(t.get("label","")) or not t.get("navigation_changed",t.get("changed")) or t.get("action","click")!="click" for t in trace):return False
-    data=_load(Path(path));data.pop(identity(app,goal),None)
-    data[identity(app,goal)]=[{ "state":t["state"],"label":nav_label(t["label"]) } for t in trace[:MAX_STEPS]]
-    data=dict(list(data.items())[-24:]);path=Path(path);permissions.require_internal(path);path.parent.mkdir(parents=True,exist_ok=True)
-    with tempfile.NamedTemporaryFile("w",encoding="utf-8",dir=path.parent,delete=False) as tmp:
-        name=tmp.name;json.dump(data,tmp,ensure_ascii=False)
-    try:os.replace(name,path)
-    finally:
-        if os.path.exists(name):os.unlink(name)
-    return True
 
-def clear(path=STORE):
-    try:permissions.require_internal(path);Path(path).unlink()
-    except FileNotFoundError:pass
+def remember(app,goal,trace,path=STORE,*,verified=False):
+    if not app or risky(goal):return False
+    return skill_memory.remember(app,goal,trace,path,verified=verified,nav_label=nav_label)
+
+
+def clear(path=STORE):return skill_memory.clear(path)
+
+
+def count(path=STORE):return skill_memory.count(path)
+
 
 def visible(targets,goal):
     """Compact IDs for all visible labels, preferring full phrase or native control."""
@@ -176,86 +165,99 @@ def visible(targets,goal):
         evidence.append(entry)
     return evidence
 
-def mark_regions(frame,box,targets,limit=8):
-    """Unlabeled native icon and shape candidates, never generated pixel guesses.
+def region_evidence(regions):
+    """Actual marker IDs and geometry only; never pretend a shape is a control."""
+    result=[]
+    for t in regions:
+        l,y,r,b=t["rect"]
+        row={"id":t["id"],"label":"Unlabelled visual marker "+t["id"],"role":"visual_candidate","source":"region",
+             "center":[(l+r)//2,(y+b)//2],"size":[r-l,b-y],"preview_only":True}
+        if t.get("geometry_hint"):row["geometry_hint"]=str(t["geometry_hint"])[:80]
+        result.append(row)
+    return result
 
-    All V markers reference real local observed rectangles. A marker is an
-    image-region preview, not evidence of a safe clickable action. Its native
-    label, if independently found, is represented by its separate U ID.
-    """
+
+def mark_regions(frame,box,targets,limit=8):
+    """Actual multi-scale edge candidates + native/panel fallback, preview only."""
     limit=max(1,min(12,int(limit)))
-    crop=frame.crop(box).convert("RGB")
-    # Resize first so overlays stay legible even at high DPI.
-    original=crop.size
-    crop.thumbnail((960,960),Image.Resampling.LANCZOS)
-    sx,sy=crop.width/original[0],crop.height/original[1]
-    draw=ImageDraw.Draw(crop);extra=[]
-    # Start with unnamed native interactive control bounds; these are more
-    # trustworthy spatial candidates than flat-color visual guesses.
+    local=frame.crop(box).convert("RGB")
+    w,h=local.size
+    if min(w,h)<2:return screen.png_b64(local),[]
+    # Exclude only a readable compact label or a real named interactive
+    # control. Broad document/window labels cannot hide nearby custom icons.
+    labelled=[]
+    for t in targets:
+        if not t.get("text") or not screen.trustworthy_observation(t):continue
+        rect=screen.valid_rect(t.get("rect"),box)
+        if not rect:continue
+        l,y,r,b=rect
+        if t.get("source")=="uia" and t.get("role") in screen.INTERACTIVE or (
+            t.get("source")=="ocr" and (r-l)<=w*.42 and (b-y)<=h*.12):
+            if (r-l)*(b-y)<=w*h*.12:labelled.append(rect)
+    excludes=[(l-box[0],y-box[1],r-box[0],b-box[1]) for l,y,r,b in labelled]
     native=[t for t in targets if t.get("source")=="uia" and t.get("role") in screen.INTERACTIVE
             and not t.get("text") and t.get("runtime_id") and not t.get("clipped")]
     native.sort(key=lambda t:(not t.get("invokable"),(t["rect"][2]-t["rect"][0])*(t["rect"][3]-t["rect"][1])))
-    native_candidates=[(t["rect"],"native") for t in native]
-    candidates=native_candidates[:max(1,limit//2)]
-    local=frame.crop(box)
-    # Interleave compact panel and higher-resolution contrast components so
-    # one detector cannot consume all marker slots in a dense toolbar.
-    panels=screen.candidate_regions(local,limit=limit*3,include_icons=True)
-    glyphs=screen.glyph_regions(local,limit=limit*3)
-    def absolute_regions(rows,origin):
-        return [((l+box[0],t+box[1],r+box[0],b+box[1]),origin) for l,t,r,b in rows]
-    flat=absolute_regions(panels,"shape");edge=absolute_regions(glyphs,"glyph")
-    for i in range(max(len(flat),len(edge))):
-        if i<len(edge):candidates.append(edge[i])
-        if i<len(flat):candidates.append(flat[i])
-    # Extra unnamed native candidates fill any remaining marker slots.
-    candidates.extend(native_candidates[max(1,limit//2):])
-    for rect,origin in candidates:
-        absolute=screen.valid_rect(rect,box)
-        if not absolute:continue
-        # Skip regions that already have an independently readable real
-        # label or identifiably duplicate another region. Do not discard an
-        # adjacent icon because a broad OCR line happens to overlap.
+    native_candidates=[{"rect":t["rect"],"origin":"native","geometry_hint":"unlabelled native bounds"} for t in native]
+    adaptive=[]
+    for item in icon_local.candidates(local,limit=limit*3,exclude=excludes):
+        l,y,r,b=item["rect"]
+        adaptive.append(dict(item,rect=(l+box[0],y+box[1],r+box[0],b+box[1])))
+    extra=[]
+    def add(item):
+        if len(extra)>=limit:return
+        absolute=screen.valid_rect(item.get("rect"),box)
+        if not absolute:return
         cx,cy=(absolute[0]+absolute[2])//2,(absolute[1]+absolute[3])//2
-        if any(x.get("text") and screen.overlapping_rect(absolute,x["rect"],.85) and (
-               absolute[0]<=((x["rect"][0]+x["rect"][2])//2)<=absolute[2]
-               and absolute[1]<=((x["rect"][1]+x["rect"][3])//2)<=absolute[3]
-               or (x["role"]=="word" or x["source"]=="uia") and x["rect"][0]<=cx<=x["rect"][2] and x["rect"][1]<=cy<=x["rect"][3]) for x in targets):continue
-        if any(screen.rect_close(absolute,t["rect"]) and screen.overlapping_rect(absolute,t["rect"],.72) for t in extra):continue
-        id="V"+str(len(extra)+1)
-        extra.append({"id":id,"source":"region","role":"visual_candidate","text":"","rect":absolute,"focused":False,"editable":False,"region_origin":origin})
-        l,t,r,b=(round((absolute[0]-box[0])*sx),round((absolute[1]-box[1])*sy),round((absolute[2]-box[0])*sx),round((absolute[3]-box[1])*sy))
-        if r<=l or b<=t:continue
-        draw.rectangle((l,t,r-1,b-1),outline="#ffbd22",width=2)
-        # Put the numbered tag outside when space is available, never obscure
-        # the icon itself. Keep the label inside image bounds.
-        tx=max(0,min(crop.width-24,l));ty=t-15 if t>=15 else min(crop.height-13,b+2)
-        draw.rectangle((tx,ty,min(tx+23,crop.width-1),min(ty+12,crop.height-1)),fill="#ffbd22")
-        draw.text((tx+2,ty),id,fill="#000000")
-        if len(extra)>=limit:break
-    if extra and any(min((r["rect"][2]-r["rect"][0])*sx,(r["rect"][3]-r["rect"][1])*sy)<30 for r in extra):
-        # Small icons shrink to a few pixels in a full-screen VLM input.
-        # Append an enlarged contact sheet of the *same* real marked regions,
-        # retaining original context in the top map and never making new IDs.
-        columns=min(4,len(extra));rows=(len(extra)+columns-1)//columns
-        cell_h=94;sheet_h=rows*cell_h+18
-        crop.thumbnail((960,max(180,960-sheet_h)),Image.Resampling.LANCZOS)
-        canvas=Image.new("RGB",(max(crop.width,columns*112),crop.height+sheet_h),"#131921")
-        canvas.paste(crop,((canvas.width-crop.width)//2,0))
-        detail=ImageDraw.Draw(canvas)
-        detail.text((6,crop.height+3),"Same observed regions (enlarged, preview only)",fill="#f6f6f6")
-        cell_w=canvas.width//columns
-        for i,item in enumerate(extra):
-            l,t,r,b=item["rect"];pad=max(4,min(16,round(min(r-l,b-t)*.18)))
-            bounds=(max(box[0],l-pad),max(box[1],t-pad),min(box[2],r+pad),min(box[3],b+pad))
-            patch=frame.crop(bounds).convert("RGB")
-            ratio=min((cell_w-16)/patch.width,70/patch.height)
-            patch=patch.resize((max(1,round(patch.width*ratio)),max(1,round(patch.height*ratio))),Image.Resampling.LANCZOS)
-            x=(i%columns)*cell_w;y=crop.height+18+(i//columns)*cell_h
-            detail.text((x+6,y+2),item["id"],fill="#ffbd22")
-            canvas.paste(patch,(x+(cell_w-patch.width)//2,y+17))
-        crop=canvas
-    return screen.png_b64(crop),extra
+        if any(screen.overlapping_rect(absolute,q,.82) and q[0]<=cx<=q[2] and q[1]<=cy<=q[3] for q in labelled):return
+        if any(icon_local.same_region(absolute,t["rect"]) for t in extra):return
+        extra.append({"id":"V"+str(len(extra)+1),"source":"region","role":"visual_candidate","text":"",
+                      "rect":absolute,"focused":False,"editable":False,"region_origin":item["origin"],
+                      "geometry_hint":str(item.get("geometry_hint",""))[:80],"preview_only":True})
+    for item in native_candidates[:max(1,limit//2)]:add(item)
+    for item in adaptive:add(item)
+    # Only pay for the older detectors when the adaptive/native candidate
+    # list leaves room. These are complementary flat panels and large glyphs.
+    if len(extra)<limit:
+        for origin,rows in (("shape",screen.candidate_regions(local,limit=limit*2,include_icons=True)),("glyph",screen.glyph_regions(local,limit=limit*2))):
+            for l,y,r,b in rows:add({"rect":(l+box[0],y+box[1],r+box[0],b+box[1]),"origin":origin,"geometry_hint":"observed shape bounds"})
+    for item in native_candidates[max(1,limit//2):]:add(item)
+    if not extra:
+        local.thumbnail((960,960),Image.Resampling.LANCZOS)
+        return screen.png_b64(local),extra
+    # Always include an independently enlarged contact sheet for each of
+    # the exact same IDs. Draw labels after final resize so they stay readable
+    # rather than shrinking tiny text twice on a 4K window.
+    columns=min(4,len(extra));rows=(len(extra)+columns-1)//columns
+    cell_h=110;sheet_h=rows*cell_h+22
+    crop=local.copy();crop.thumbnail((960,max(230,960-sheet_h)),Image.Resampling.LANCZOS)
+    sx,sy=crop.width/w,crop.height/h
+    try:font=ImageFont.load_default(size=15)
+    except (TypeError,OSError):font=ImageFont.load_default()
+    draw=ImageDraw.Draw(crop)
+    for item in extra:
+        l,y,r,b=item["rect"]
+        l,y,r,b=round((l-box[0])*sx),round((y-box[1])*sy),round((r-box[0])*sx),round((b-box[1])*sy)
+        draw.rectangle((l,y,max(l,r-1),max(y,b-1)),outline="#ffbd22",width=2)
+        tag_w=32;tag_h=19
+        tx=max(0,min(crop.width-tag_w,l));ty=y-tag_h if y>=tag_h else max(0,min(crop.height-tag_h,b+1))
+        draw.rectangle((tx,ty,min(tx+tag_w-1,crop.width-1),min(ty+tag_h-1,crop.height-1)),fill="#ffbd22")
+        draw.text((tx+2,ty+1),item["id"],font=font,fill="#000000")
+    canvas=Image.new("RGB",(max(crop.width,columns*144),crop.height+sheet_h),"#131921")
+    canvas.paste(crop,((canvas.width-crop.width)//2,0))
+    detail=ImageDraw.Draw(canvas)
+    detail.text((6,crop.height+2),"Same real regions, enlarged; preview only",font=font,fill="#f6f6f6")
+    cell_w=canvas.width//columns
+    for i,item in enumerate(extra):
+        l,y,r,b=item["rect"];pad=max(4,min(16,round(min(r-l,b-y)*.18)))
+        bounds=(max(box[0],l-pad),max(box[1],y-pad),min(box[2],r+pad),min(box[3],b+pad))
+        patch=frame.crop(bounds).convert("RGB")
+        ratio=min((cell_w-16)/patch.width,80/patch.height)
+        patch=patch.resize((max(1,round(patch.width*ratio)),max(1,round(patch.height*ratio))),Image.Resampling.LANCZOS)
+        x=(i%columns)*cell_w;off=crop.height+22+(i//columns)*cell_h
+        detail.text((x+6,off+1),item["id"],font=font,fill="#ffbd22")
+        canvas.paste(patch,(x+(cell_w-patch.width)//2,off+22))
+    return screen.png_b64(canvas),extra
 
 
 def unique_label(targets,label):
@@ -265,10 +267,10 @@ def unique_label(targets,label):
 
 def lookup(hints,state,targets,failed):
     for hint in hints:
-        if hint["state"]!=state:continue
+        if not skill_memory.matches_state(hint,state):continue
         target=unique_label(targets,hint["label"])
         if target and (state,canonical(target["text"])) not in failed and not risky(target["text"]):
-            return {"action":"click","target":target["id"],"reason":"匹配已有导航依据与当前动作标签","_learned":True}
+            return {"action":"click","target":target["id"],"reason":"匹配已核验任务的当前导航控件","_learned":True,"_memory_hint":hint}
     return None
 
 def schema(targets,vision=False,verifier=False):
@@ -295,7 +297,7 @@ def prompt(goal,targets,trace,failed,vision=False):
         "Additional tools: move, double_click, right_click use visible destination ID; drag requires both target and destination IDs; key_tap or key_hold needs a named key and bounded duration. Use only explicitly requested extra actions; otherwise prefer click. "
         "Recovery: if an attempted action was ineffective, chose an invalid target, or had no observable result, choose a different currently visible, goal-relevant target. Do not repeat excluded labels or invent a retry due to changed clocks, counters, layout or focus. Never repeat irreversible input. If no safe alternative exists choose error. A failed or uncertain action is NOT task completion. "
         "Reason at most 8 words. "
-        +("Image available: markers V1 etc indicate actual unlabelled region candidates; any enlarged tile repeats the same marker ID, not a new location. Prefer the ID for a graphical target; if no ID, choose error. Never invent pixel coordinates. " if vision else "")
+        +("Image available: V markers indicate actual unlabelled rectangles; enlarged tiles repeat the same IDs. Geometry hints describe shape only, NOT icon function or authorization. Prefer a current ID for graphical preview if visually clear; otherwise choose error. Never invent pixel coordinates. " if vision else "")
         +"GOAL: "+goal+"\\nCURRENT SCREEN: "+json.dumps(targets,ensure_ascii=False,separators=(",",":"))+
         "\\nPAST STEPS (progress, not completion): "+json.dumps(recent,ensure_ascii=False,separators=(",",":"))+
         "\\nFAILED LABELS: "+json.dumps(failed,ensure_ascii=False))
@@ -313,6 +315,51 @@ def completion_proof(target):
     if re.search(r"未完成|没完成|未成功|失败|未通过|待完成|进行中|完成后|完成率|成功率|尚需|not\s+(?:yet\s+)?(?:completed?|successful|passed|achieved)|incomplete|failed|remaining|unsuccessful|pending|in progress|success rate|complete(?:d)? after",label,re.I):
         return False
     return bool(re.search(r"已完成|完成成功|任务完成|挑战完成|通关成功|已达成|已通过|成功完成|\b(?:completed|successfully completed|challenge complete|task complete|practice complete|passed|success)\b",label,re.I))
+
+def completion_candidate(goal,evidence):
+    """A unique directly named positive status, not a guessed completion."""
+    generic={"complete","completed","success","successful","successfully","passed","done","task","tasks","challenge","the","all","is","was","has","been","a","status","finished"}
+    goal_words=set(re.findall(r"[a-z0-9]+",goal.casefold()))
+    current=[]
+    for row in evidence:
+        if not completion_proof(row):continue
+        label=str(row.get("label",""))
+        words={w for w in re.findall(r"[a-z0-9]+",label.casefold()) if w not in generic and len(w)>=3}
+        zh=re.sub(r"全部完成|完成成功|任务完成|挑战完成|通关成功|已完成|已成功|已达成|已通过|成功完成|完成|成功|已通过","",label)
+        topic="".join(re.findall(r"[\u3400-\u9fff]",zh))
+        if words and words<=goal_words or len(topic)>=2 and topic in screen.canonical(goal):
+            current.append(row)
+    return current[0] if len(current)==1 else None
+
+
+def strict_terminal_match(goal,proof):
+    """Exact *single* completion request and explicit positive status phrase.
+
+    This is only eligible after independent same-window readback. Compound
+    tasks (extra operation, reward, quantity, condition, or qualifier) never
+    use this shortcut; their completion requires separate goal verification.
+    """
+    if not completion_proof(proof):return False
+    raw=str(goal).strip().rstrip("。！! .")
+    label=str(proof.get("label","")).strip().rstrip("。！! .")
+    english=re.fullmatch(r"(?:please\s+)?(?:complete|finish)\s+(?:the\s+)?(.+?)(?:\s+and\s+stop\s+when\s+it\s+is\s+completed)?",raw,re.I)
+    literal=re.fullmatch(r"(.+?)\s+(?:successfully completed|completed|complete|passed|finished)",label,re.I)
+    if english and literal:
+        def subject(value):
+            value=value.casefold().strip()
+            # Only these generic task-type suffixes may differ. Never remove
+            # quantities, 'all', target names, conditions, or further actions.
+            value=re.sub(r"\s+(?:challenge|task)$","",value)
+            if not re.fullmatch(r"[a-z][a-z ]{2,80}",value) or re.search(r"\b(?:and|then|or|after|before|if|all|every|not|except|claim|reward|open|click|submit|save|send|stop)\b",value):return ""
+            return " ".join(value.split())
+        a,b=subject(english[1]),subject(literal[1])
+        return bool(a and a==b and a not in ("task","challenge","status","practice workflow"))
+    zh=re.fullmatch(r"(?:请帮我|帮我|请)?(?:完成|做完)([\u3400-\u9fff]{2,40})",raw)
+    shown=re.fullmatch(r"([\u3400-\u9fff]{2,40})(?:已完成|完成成功|已通过|成功完成)",label)
+    if zh and shown and not re.search(r"然后|接着|并且|并|以及|领取|奖励|所有|全部|每个|同时|不要|不再|文件|保存|提交",zh[1]):
+        return zh[1]==shown[1]
+    return False
+
 
 def fresh_completion_proof(proof,targets,fresh):
     """Repeat literal completion evidence on a second screenshot of same hwnd.
@@ -554,6 +601,10 @@ def action_policy(result,targets,box,goal,vision=False):
     if risky(goal) or risky_evidence(t) or risky_evidence(action.get("destination_evidence",{})) or risky(result.get("reason","")):
         action["manual_only"]=True
     if kind=="click":
+        # A literal completed-status row is evidence, not an automatic
+        # navigation button. A model must not click it to "verify" the goal.
+        if completion_proof(dict(t,label=t.get("text",""))):
+            action["manual_only"]=True
         intent=seek_intent(goal)
         if intent and intent["verb"] in ("查找","寻找","找到","定位"):
             raise ValueError("仅查找/定位目标不能执行点击")
@@ -624,6 +675,17 @@ class Session:
         self.recoveries=0;self.recovery_history=[];self._recovered_states=set()
         self.recovery_pending=False;self.dispatch_uncertain=False
         self.observation_pending=False;self.observation_notice=""
+    def invalidate_hints(self):
+        # A stale route is not a new permission. Stop using the remembered
+        # sequence and remove only this task's cache entry.
+        self.hints=[]
+        try:skill_memory.invalidate(self.app,self.goal,self.path)
+        except (OSError,RuntimeError,ValueError):pass
+    def cached_choice(self,state,targets):
+        matching=any(skill_memory.matches_state(h,state) for h in self.hints)
+        action=lookup(self.hints,state,targets,self.failed)
+        if matching and not action:self.invalidate_hints()
+        return action
     def state(self,targets,delta,settle=False):
         """Read observations; optionally allow two bounded post-action settle reads.
 
@@ -659,7 +721,12 @@ class Session:
             # Pixel motion alone (e.g. animated games) never authorizes learning.
             step["changed"]=changed;step["navigation_changed"]=nav_changed
             step["observed"]=delta
+            step["after_state"]=state
             step["outcome"]="navigation_changed" if nav_changed else "focus_changed" if focus_changed else "no_evidence" if not observed else "no_observed_progress"
+            hint=step.pop("_memory_hint",None)
+            stale_hint=hint is not None and (not nav_changed or not skill_memory.matches_after(hint,state))
+            if stale_hint:self.invalidate_hints()
+            elif hint is not None:self.cached+=1
             self.trace.append(step)
             if not changed:
                 self.failed.add((step["state"],canonical(step["label"])))
@@ -670,6 +737,7 @@ class Session:
                 if step.get("label"):self._failed_labels_anywhere.add(canonical(step["label"]))
                 self.observation_notice="已发出操作，但回读没有可核实变化；不会重复同一操作。"
             else:self.observation_notice="已观察到界面状态变化；仍需核验目标是否完成。" if nav_changed else "已观察到焦点或控件值变化；仍需核验目标是否完成。"
+            if stale_hint:self.observation_notice+=" 记忆中的后续画面不再匹配，已丢弃旧路线并重新规划。"
             self.last_change=changed
         self.last_state=state
         self._last_focus=focus;self._last_observed=observed
@@ -705,6 +773,7 @@ class Session:
         state=self.last_state if state is None else state
         if self.dispatch_uncertain or self.pending is not None or state!=self.last_state:return False
         if not isinstance(action,dict):return True
+        if action.get("_learned"):self.invalidate_hints()
         candidate=dict(action)
         # Attach only actually observed evidence to a raw model target. Never
         # treat an arbitrary model-provided label as an observed control.
@@ -745,6 +814,7 @@ class Session:
         """
         if self.dispatch_uncertain:return
         self.dispatch_uncertain=True
+        if isinstance(action,dict) and action.get("_learned") or self.pending is not None and self.pending.get("_memory_hint"):self.invalidate_hints()
         self.recovery_pending=False;self.observation_pending=False
         if self.pending is None:
             action=action if isinstance(action,dict) else {"action":"unknown"}
@@ -803,7 +873,9 @@ class Session:
             self.pending["state_op"]=action["state_op"]
             self.pending["desired_state"]=action["desired_state"]
         self.dispatched+=1
-        if action.get("_learned"):self.cached+=1
-    def done(self):
-        if self.dispatch_uncertain or self.recovery_pending or self.pending is not None:return False
-        return remember(self.app,self.goal,self.trace,self.path)
+        hint=action.get("_memory_hint")
+        if action.get("_learned") and hint in self.hints and skill_memory.matches_state(hint,self.last_state):
+            self.pending["_memory_hint"]=hint
+    def done(self,*,verified=False):
+        if not verified or getattr(self,"manual_used",False) or self.dispatch_uncertain or self.recovery_pending or self.pending is not None:return False
+        return remember(self.app,self.goal,self.trace,self.path,verified=True)

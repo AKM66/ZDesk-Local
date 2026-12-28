@@ -22,8 +22,15 @@ class VisualTask(unittest.TestCase):
         b=button("U7","Practice",180)
         self.assertIsNone(v.unique_label([a,b],"Practice"))
         self.assertEqual(v.state_key([a]),v.state_key([b]))
-        self.assertIsNone(v.lookup([{"state":v.state_key([a]),"label":"Practice"}],v.state_key([a]),[a,b],set()))
-        self.assertEqual(v.lookup([{"state":v.state_key([a]),"label":"Practice"}],v.state_key([b]),[b],set())["target"],"U7")
+        with tempfile.TemporaryDirectory() as d:
+            path=Path(d)/"skills.json"
+            sess=v.Session("complete practice","fixture.exe",path=path)
+            sess.state([a],"");sess.record({"action":"click","evidence":a})
+            sess.state([button("U2","Details")],"actual state changed")
+            self.assertTrue(sess.done(verified=True))
+            hints=v.load("fixture.exe","complete practice",path)
+            self.assertIsNone(v.lookup(hints,v.state_key([a]),[a,b],set()))
+            self.assertEqual(v.lookup(hints,v.state_key([b]),[b],set())["target"],"U7")
     def test_safety(self):
         box=(0,0,640,480)
         safe=target("O1","Daily tasks",[30,20,130,50])
@@ -49,10 +56,11 @@ class VisualTask(unittest.TestCase):
             sess.state([a],"");sess.record({"action":"click","evidence":a})
             sess.state([b],"actual screen changed");sess.record({"action":"click","evidence":b})
             sess.state([button("U3","Practice complete")],"actual screen changed")
-            self.assertTrue(sess.done())
+            self.assertFalse(sess.done())  # independent completion permit required
+            self.assertTrue(sess.done(verified=True))
             self.assertNotIn("complete practice",path.read_text())
             other=v.Session("complete practice","fixture.exe",path=path)
-            self.assertEqual(len(other.hints),2)
+            self.assertEqual(len(other.hints),1)  # irreversible Finish never cached
             self.assertEqual(v.load("different.exe","complete practice",path),[])
             v.clear(path);self.assertFalse(path.exists())
     def test_budget(self):

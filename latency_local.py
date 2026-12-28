@@ -14,10 +14,20 @@ def record_queue_wait(seconds):
 class ModelGate:
     """Serialize requests to the single resident local model, with cancellable
     waits and timings. This is not a way to bypass the runtime's model lock."""
-    def __init__(self):self._lock=threading.Lock()
+    def __init__(self):
+        self._lock=threading.Lock()
+        self._wait_lock=threading.Lock();self._waiters=0
+    def waiting(self):
+        """Number of foreground requesters waiting; no user/task data."""
+        with self._wait_lock:return self._waiters
+    def _mark_wait(self,delta):
+        with self._wait_lock:self._waiters+=delta
     def acquire(self,blocking=True,timeout=-1):
         started=time.perf_counter()
-        acquired=self._lock.acquire(blocking,timeout)
+        if blocking:self._mark_wait(1)
+        try:acquired=self._lock.acquire(blocking,timeout)
+        finally:
+            if blocking:self._mark_wait(-1)
         if blocking and acquired:record_queue_wait(time.perf_counter()-started)
         return acquired
     def release(self):self._lock.release()
@@ -26,14 +36,17 @@ class ModelGate:
     def __exit__(self,*args):self.release()
     @contextmanager
     def request(self,cancelled=lambda:False,poll=.05):
-        acquired=False;started=time.perf_counter()
+        acquired=False;started=time.perf_counter();marked=True
+        self._mark_wait(1)
         try:
             while not cancelled():
                 if self._lock.acquire(timeout=max(.01,min(.25,poll))):
                     acquired=True;break
+            self._mark_wait(-1);marked=False
             record_queue_wait(time.perf_counter()-started)
             yield acquired and not cancelled()
         finally:
+            if marked:self._mark_wait(-1)
             if acquired:self._lock.release()
 
 def record(kind,model,body,started,first=None):
