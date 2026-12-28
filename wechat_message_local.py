@@ -25,6 +25,8 @@ class Request:
     body:str|None
     launch:bool
     error:str=""
+    generate:bool=False
+    rounds:int=1
 @dataclass(frozen=True)
 class Pending:
     recipient:str
@@ -52,6 +54,8 @@ def _body(value):
     value=_unquote(value)
     return value if value.strip() else None
 
+def _delegated_chat(text):
+    return bool(re.fullmatch(r"(?:(?:随便|你自己|你看着|自由)\s*(?:发(?:消息)?|聊)|(?:替我|帮我|和他|和她)\s*聊(?:几句|几条|一会儿|一会|一下))(?:[，,、 ]*(?:替我|帮我|和他|和她)\s*聊(?:几句|几条|一会儿|一会|一下))?[。！! ]*",str(text or "").strip()))
 def _validate_body(body):
     if body is None:return ""
     if len(body)>1200 or any(ord(c)<32 and c not in "\n\r\t" for c in body):return "消息正文超出长度或包含不可用字符，请提供普通文本。"
@@ -72,7 +76,7 @@ def parse(text):
     return None
 
 def pending(request,now=time.monotonic):
-    if not request.recipient or request.body is not None or request.error:return None
+    if not request.recipient or request.body is not None or request.error or request.generate:return None
     return Pending(request.recipient,now()+TTL)
 
 def is_cancel(text):return bool(_CANCEL.fullmatch(str(text or "").strip()))
@@ -85,6 +89,8 @@ def reply(state,text,now=time.monotonic):
     m=_BODY_PREFIX.match(raw)
     if m:
         body=_unquote(raw[m.end():].strip()) or None
+    elif _delegated_chat(raw):
+        return Request(state.recipient,None,False,"",True,3)
     elif parse(raw) is not None or tasks.route_intent(raw)=="action":
         return None
     else:

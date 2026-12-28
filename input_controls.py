@@ -71,15 +71,31 @@ class INPUT(ctypes.Structure):
     _fields_ = [("type", wintypes.DWORD), ("u", INPUT_UNION)]
 
 
+# Windows maps absolute SendInput values to virtual desktop pixels. Choose
+# the center of each pixel's 16-bit normalized interval, avoiding the one-pixel
+# error of using coordinate*65535/(extent-1).
+def normalized_absolute(coordinate,origin,extent):
+    if (type(coordinate) is not int or type(origin) is not int or type(extent) is not int
+            or not 1<=extent<=65536 or not origin<=coordinate<origin+extent):
+        raise ValueError("physical coordinate outside virtual desktop")
+    offset=coordinate-origin
+    return ((2*offset+1)*65536)//(2*extent)
+
+
 class WindowsDriver:
-    """Standard documented User32 cursor and SendInput operations."""
+    """Standard documented User32 SendInput operations only.
+
+    Movement is also injected via SendInput (not SetCursorPos), allowing the
+    physical-input monitor to distinguish low-level injected move events.
+    """
+    deferred_motion=True
 
     def __init__(self):
         self.user = ctypes.WinDLL("user32", use_last_error=True)
         self.user.SendInput.argtypes = [wintypes.UINT, ctypes.POINTER(INPUT), ctypes.c_int]
         self.user.SendInput.restype = wintypes.UINT
-        self.user.SetCursorPos.argtypes = [ctypes.c_int, ctypes.c_int]
-        self.user.SetCursorPos.restype = wintypes.BOOL
+        self.user.GetSystemMetrics.argtypes = [ctypes.c_int]
+        self.user.GetSystemMetrics.restype = ctypes.c_int
         self.user.GetCursorPos.argtypes = [ctypes.POINTER(wintypes.POINT)]
         self.user.GetCursorPos.restype = wintypes.BOOL
         self.user.GetAsyncKeyState.argtypes = [ctypes.c_int]
@@ -90,8 +106,17 @@ class WindowsDriver:
             raise OSError("Windows rejected input; check the verified target and normal desktop permissions")
 
     def move_to(self, x, y):
-        if not self.user.SetCursorPos(x, y):
-            raise OSError("SetCursorPos failed")
+        # SM_X/Y/CX/CYVIRTUALSCREEN, in the process's DPI-aware physical
+        # coordinate space. MOUSEEVENTF_VIRTUALDESK handles negative origins.
+        left=int(self.user.GetSystemMetrics(76));top=int(self.user.GetSystemMetrics(77))
+        width=int(self.user.GetSystemMetrics(78));height=int(self.user.GetSystemMetrics(79))
+        px=normalized_absolute(x,left,width);py=normalized_absolute(y,top,height)
+        event=INPUT()
+        event.type=0
+        # MOVE | VIRTUALDESK | ABSOLUTE. Standard SendInput marks the event as
+        # injected; never synthesize a physical-input monitor exception.
+        event.u.mi=MOUSEINPUT(px,py,0,0x0001|0x4000|0x8000,0,0)
+        self._send(event)
 
     def position(self):
         point = wintypes.POINT()
@@ -290,6 +315,14 @@ def _perform_validated(a, guard, point_guard, *, driver=None, sleep=time.sleep):
     def move(point):
         check(point)
         driver.move_to(*point)
+        # SendInput may queue movement briefly. Verify exact pointer receipt
+        # within a bounded 80ms, without resending or relaxing any live guard.
+        # A physical-input version change stops immediately during this wait.
+        if getattr(driver,"deferred_motion",False):
+            for _ in range(8):
+                check(point)
+                if driver.position()==point:break
+                sleep(.01)
         check(point, actual=True)
 
     def pause(ms, point=None):

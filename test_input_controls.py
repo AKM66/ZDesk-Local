@@ -270,6 +270,53 @@ class InputControlsTests(unittest.TestCase):
             controls.request_foreground(99,is_same_target=lambda:state["valid"],
                 get_foreground=lambda:99,request=lambda h:None,allowed_previous={1})
 
+    def test_virtual_desktop_absolute_mapping_roundtrips_exact_pixels(self):
+        for origin,extent in ((0,1920),(-1280,3840),(-1920,4480),(0,1),(0,32768)):
+            for coordinate in (origin,origin+extent//2,origin+extent-1):
+                normalized=controls.normalized_absolute(coordinate,origin,extent)
+                self.assertTrue(0<=normalized<=65535)
+                self.assertEqual(origin+(normalized*extent)//65536,coordinate)
+        for coordinate in (-1281,2560):
+            with self.assertRaises(ValueError):controls.normalized_absolute(coordinate,-1280,3840)
+        with self.assertRaises(ValueError):controls.normalized_absolute(0,0,0)
+
+    def test_windows_driver_move_uses_injected_absolute_virtual_desktop_flags(self):
+        from types import SimpleNamespace
+        driver=controls.WindowsDriver.__new__(controls.WindowsDriver)
+        metrics={76:-1280,77:-100,78:3840,79:1540}
+        driver.user=SimpleNamespace(GetSystemMetrics=metrics.__getitem__)
+        events=[]
+        driver._send=lambda event:events.append(
+            (event.type,event.u.mi.dx,event.u.mi.dy,event.u.mi.dwFlags,event.u.mi.mouseData))
+        driver.move_to(100,50)
+        self.assertEqual(len(events),1)
+        kind,dx,dy,flags,data=events[0]
+        self.assertEqual(kind,0);self.assertEqual(flags,0x0001|0x4000|0x8000)
+        self.assertEqual(data,0)
+        self.assertEqual((metrics[76]+dx*metrics[78]//65536,
+                          metrics[77]+dy*metrics[79]//65536),(100,50))
+
+    def test_deferred_pointer_receipt_no_redispatch_and_no_click_until_exact(self):
+        self.driver.deferred_motion=True
+        self.driver.move_to=lambda x,y:self.driver.event(("move",x,y))
+        def sleep(seconds):
+            self.sleep_calls.append(seconds)
+            if len(self.sleep_calls)==2:self.driver.cursor=(100,90)
+        controls.perform({"action":"click","x":100,"y":90},self.size,
+                         lambda:self.active,self.location_ok,driver=self.driver,sleep=sleep)
+        self.assertEqual(self.driver.events,[("move",100,90),("button_down","left"),("button_up","left")])
+        self.assertEqual(len(self.sleep_calls),2)
+
+    def test_deferred_pointer_version_change_stops_before_click(self):
+        self.driver.deferred_motion=True
+        self.driver.move_to=lambda x,y:self.driver.event(("move",x,y))
+        def sleep(seconds):self.active=False
+        with self.assertRaises(controls.InputStopped):
+            controls.perform({"action":"click","x":100,"y":90},self.size,
+                             lambda:self.active,self.location_ok,driver=self.driver,sleep=sleep)
+        self.assertEqual(self.driver.events,[("move",100,90)])
+        self.assertFalse(self.driver.down)
+
     def test_native_input_layout_windows(self):
         import os
         if os.name != "nt":
