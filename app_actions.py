@@ -1,7 +1,7 @@
 """Explicit local application commands; no arbitrary keyboard scripts or remote debug ports."""
 import ctypes as c
 from ctypes import wintypes as w
-import os,re,shutil,subprocess
+import os,re,shutil,subprocess,time,uuid,json,stat
 from urllib.parse import urlsplit
 from pathlib import Path
 import task_local as tasks
@@ -153,3 +153,314 @@ def open_code(request,cancelled=lambda:False):
     if cancelled():return ""
     subprocess.Popen([str(exe),"--reuse-window",str(p)],shell=False)
     return "已请求 VS Code 打开："+str(p)+"（未运行代码或扩展命令）"
+
+# A cross-application handoff must carry actual launch and window evidence.
+# These adapters never infer success from Popen, a process name, or a model.
+def _visible_windows():
+    hits=[]
+    U.IsWindowVisible.argtypes=[w.HWND];U.IsWindowVisible.restype=w.BOOL
+    U.GetWindowTextW.argtypes=[w.HWND,w.LPWSTR,c.c_int];U.GetWindowTextW.restype=c.c_int
+    callback_type=c.WINFUNCTYPE(w.BOOL,w.HWND,w.LPARAM)
+    @callback_type
+    def collect(hwnd,param):
+        if U.IsWindowVisible(hwnd):hits.append(hwnd)
+        return True
+    U.EnumWindows(collect,0)
+    return hits
+
+def _title(hwnd):
+    title=c.create_unicode_buffer(512);U.GetWindowTextW(hwnd,title,len(title))
+    return title.value.strip()
+
+def _pid(hwnd):
+    pid=w.DWORD();U.GetWindowThreadProcessId(hwnd,c.byref(pid))
+    return int(pid.value)
+
+def _normalized(value):return os.path.normcase(os.path.normpath(str(value)))
+
+def _window_evidence(kind,target,hwnd,exe,message):
+    return {"verified":True,"kind":kind,"target":str(target),"hwnd":int(hwnd),"pid":_pid(hwnd),"exe":str(exe),"message":message}
+
+def _unverified(kind,target,message):
+    return {"verified":False,"kind":kind,"target":str(target),"message":message}
+
+def _file_identity(path):
+    p=Path(path)
+    if not p.is_absolute() or p.resolve(strict=True)!=p or not p.is_file() or p.is_symlink():
+        raise ValueError("目标不是普通本机绝对文件路径")
+    st=p.stat()
+    if not stat.S_ISREG(st.st_mode) or getattr(st,"st_file_attributes",0)&0x400:
+        raise ValueError("目标为链接或非普通文件")
+    return (st.st_dev,st.st_ino,st.st_size,st.st_mtime_ns)
+
+def _document_title_matches(title,path):
+    title=str(title).strip().casefold()
+    p=Path(path)
+    prefixes={p.name.casefold(),p.stem.casefold()}
+    return any(title==x or any(title.startswith(x+sep) for sep in (" - "," – "," — "," | "," - WPS"," [")) for x in prefixes if x)
+
+def _editor_windows(path,exe):
+    # Only disclose matches for this exact requested basename and executable.
+    result=[]
+    for h in _visible_windows():
+        if _document_title_matches(_title(h),path) and _normalized(window_executable_path(h))==_normalized(exe):
+            result.append(h)
+    return result
+
+def _wait_until(probe,cancelled,seconds=12,progress=lambda _:None):
+    deadline=time.monotonic()+seconds
+    while not cancelled():
+        result=probe()
+        if result:return result
+        if time.monotonic()>=deadline:return None
+        time.sleep(.28)
+    return None
+
+def _ps_json(code,env,cancelled=lambda:False,timeout=6):
+    if cancelled():return None
+    result=subprocess.run(["powershell.exe","-NoLogo","-NoProfile","-NonInteractive","-Command",code],
+                          env=dict(os.environ,**env),capture_output=True,encoding="utf-8",errors="replace",
+                          timeout=timeout,creationflags=getattr(subprocess,"CREATE_NO_WINDOW",0))
+    if cancelled() or result.returncode!=0:return None
+    try:return json.loads(result.stdout)
+    except (ValueError,TypeError):return None
+
+def _explorer_folder_hwnd(folder,cancelled=lambda:False,selected_file=None):
+    # Shell.Application reports the actual folder path. Never return unrelated
+    # Explorer windows or Locations: only the explicit request is compared.
+    code="""
+    [Console]::OutputEncoding=[Text.UTF8Encoding]::new($false)
+    $wanted=[IO.Path]::GetFullPath($env:ZDESK_SHOW_FOLDER).TrimEnd([IO.Path]::DirectorySeparatorChar)
+    $ids=@()
+    $wantedFile=[string]$env:ZDESK_SHOW_FILE
+    $shell=New-Object -ComObject Shell.Application
+    foreach($win in @($shell.Windows())){
+      try{
+        if([IO.Path]::GetFileName([string]$win.FullName) -ine 'explorer.exe'){continue}
+        $actual=[IO.Path]::GetFullPath([string]$win.Document.Folder.Self.Path).TrimEnd([IO.Path]::DirectorySeparatorChar)
+        if([String]::Equals($actual,$wanted,[StringComparison]::OrdinalIgnoreCase)){
+          if($wantedFile){
+            $items=$win.Document.SelectedItems()
+            if([int]$items.Count -ne 1){continue}
+            if(-not [String]::Equals([string]$items.Item(0).Path,$wantedFile,[StringComparison]::OrdinalIgnoreCase)){continue}
+          }
+          $ids+= [long]$win.HWND
+        }
+      }catch{}
+    }
+    ConvertTo-Json -InputObject @($ids | Select-Object -Unique) -Compress
+    """
+    try:ids=_ps_json(code,{"ZDESK_SHOW_FOLDER":str(folder),"ZDESK_SHOW_FILE":str(selected_file or "")},cancelled)
+    except (OSError,subprocess.TimeoutExpired):return None
+    if not isinstance(ids,list):return None
+    actual=[h for h in ids if type(h) is int and h>0 and U.IsWindowVisible(h) and _normalized(window_executable_path(h))==_normalized(Path(os.environ["SystemRoot"])/"explorer.exe")]
+    return actual[0] if len(actual)==1 else None
+
+def _explorer_select_exact(hwnd,path,cancelled):
+    # Recovery: do one exact Shell selection only after the requested folder
+    # is independently visible. No synthetic keyboard, no guessing coordinates.
+    code="""
+    [Console]::OutputEncoding=[Text.UTF8Encoding]::new($false)
+    $wanted=[IO.Path]::GetFullPath($env:ZDESK_SHOW_FILE)
+    $dir=[IO.Path]::GetDirectoryName($wanted)
+    $name=[IO.Path]::GetFileName($wanted)
+    $shell=New-Object -ComObject Shell.Application
+    $targets=@()
+    foreach($win in @($shell.Windows())){
+      try{
+        if([long]$win.HWND -ne [long]$env:ZDESK_SHOW_HWND){continue}
+        if([IO.Path]::GetFileName([string]$win.FullName) -ine 'explorer.exe'){continue}
+        if([string]$win.Document.Folder.Self.Path -ine $dir){continue}
+        $targets+=,$win
+      }catch{}
+    }
+    if($targets.Count -ne 1){ConvertTo-Json -InputObject $false -Compress;return}
+    try{
+      $view=$targets[0].Document
+      $item=$view.Folder.ParseName($name)
+      if($null -eq $item -or [string]$item.Path -ine $wanted){ConvertTo-Json -InputObject $false -Compress;return}
+      # SVSI_SELECT | DESELECTOTHERS | ENSUREVISIBLE | FOCUSED. Selection
+      # changes only the Explorer view, not files or other apps.
+      $view.SelectItem($item,29)
+      ConvertTo-Json -InputObject $true -Compress
+    }catch{ConvertTo-Json -InputObject $false -Compress}
+    """
+    if cancelled():return False
+    try:return _ps_json(code,{"ZDESK_SHOW_HWND":str(hwnd),"ZDESK_SHOW_FILE":str(path)},cancelled) is True
+    except (OSError,subprocess.TimeoutExpired):return False
+
+def _browser_executable():
+    import app_catalog
+    choices=[]
+    for folder in (os.environ.get("ProgramFiles(x86)"),os.environ.get("ProgramFiles"),os.environ.get("ProgramW6432")):
+        if folder:
+            choices.extend(((Path(folder)/"Microsoft"/"Edge"/"Application"/"msedge.exe","Microsoft Corporation"),
+                            (Path(folder)/"Google"/"Chrome"/"Application"/"chrome.exe","Google LLC")))
+    seen=set()
+    for path,publisher in choices:
+        try:
+            full=path.resolve(strict=True)
+            key=_normalized(full)
+            if key in seen:continue
+            seen.add(key)
+            if full.is_file() and app_catalog.validate_signed(full,publisher):return full
+        except (OSError,ValueError):pass
+    return None
+
+def _browser_profile_pid(hwnd,profile,cancelled):
+    pid=_pid(hwnd)
+    if not pid:return False
+    # The isolated browser's path is explicitly set by ZDesk; the queried
+    # command line is never logged or returned, just exact profile match.
+    code="""
+    [Console]::OutputEncoding=[Text.UTF8Encoding]::new($false)
+    $pidValue=[int]$env:ZDESK_SHOW_PID
+    $p=Get-CimInstance Win32_Process -Filter "ProcessId=$pidValue" -ErrorAction SilentlyContinue
+    $needle='--user-data-dir='+$env:ZDESK_SHOW_PROFILE
+    $cmd=[string]$p.CommandLine
+    $ok=$cmd.IndexOf($needle,[StringComparison]::OrdinalIgnoreCase) -ge 0
+    ConvertTo-Json -InputObject $ok -Compress
+    """
+    try:return _ps_json(code,{"ZDESK_SHOW_PID":str(pid),"ZDESK_SHOW_PROFILE":str(profile)},cancelled) is True
+    except (OSError,subprocess.TimeoutExpired):return False
+
+def _browser_address(hwnd,cancelled):
+    # Read only the unique browser-chrome address edit, never page edits or
+    # password fields. Document descendants are pruned before scanning.
+    code="""
+    [Console]::OutputEncoding=[Text.UTF8Encoding]::new($false)
+    Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes
+    $root=[Windows.Automation.AutomationElement]::FromHandle([IntPtr][long]$env:ZDESK_SHOW_HWND)
+    $walk=[Windows.Automation.TreeWalker]::ControlViewWalker
+    $q=New-Object 'System.Collections.Generic.Queue[Windows.Automation.AutomationElement]'
+    $q.Enqueue($root);$values=@();$seen=0
+    while($q.Count -gt 0 -and $seen -lt 350){
+      $item=$q.Dequeue();$seen++
+      try{
+        $c=$item.Current
+        if($c.ControlType -eq [Windows.Automation.ControlType]::Document){continue}
+        if($c.ControlType -eq [Windows.Automation.ControlType]::Edit -and -not $c.IsPassword -and -not $c.IsOffscreen){
+          $id=[string]$c.AutomationId;$name=[string]$c.Name
+          if($id -match '^(addressEditBox|omnibox|urlbar)$' -or $name -match '^(Address and search bar|Address bar|地址和搜索栏|地址栏)$'){
+            $vp=$null
+            if($item.TryGetCurrentPattern([Windows.Automation.ValuePattern]::Pattern,[ref]$vp)){
+              $value=[string]$vp.Current.Value
+              if($value.Length -le 2000){$values+=$value}
+            }
+          }
+        }
+        $child=$walk.GetFirstChild($item)
+        while($child -ne $null -and $q.Count -lt 350){$q.Enqueue($child);$child=$walk.GetNextSibling($child)}
+      }catch{}
+    }
+    ConvertTo-Json -InputObject @($values) -Compress
+    """
+    try:values=_ps_json(code,{"ZDESK_SHOW_HWND":str(int(hwnd))},cancelled)
+    except (OSError,subprocess.TimeoutExpired):return None
+    return values[0] if isinstance(values,list) and len(values)==1 and isinstance(values[0],str) else None
+
+def show_verified(kind,target,cancelled=lambda:False,progress=lambda _:None):
+    """Actual, bounded display adapter for verified cross-app workflow outputs.
+    No global keyboard, no focus stealing, no reads of unrelated app content."""
+    import app_catalog
+    import file_permissions as permissions
+    if kind not in ("wps","word","vscode","explorer","browser"):
+        raise ValueError("没有允许的跨应用展示工具")
+    if cancelled():return _unverified(kind,target,"操作已停止")
+    if kind=="browser":
+        import public_web
+        url=public_web.clean_url(str(target))
+        exe=_browser_executable()
+        if not exe:return _unverified(kind,target,"未找到已验证签名的 Edge/Chrome，不启动未知浏览器")
+        folder=permissions.state_root()/"browser-sessions"
+        permissions.require_internal(folder)
+        if folder.resolve()!=folder or folder.is_symlink():raise ValueError("浏览器内部数据目录已重定向")
+        folder.mkdir(parents=True,exist_ok=True)
+        profile=folder/uuid.uuid4().hex
+        permissions.require_internal(profile)
+        profile.mkdir(exist_ok=False)
+        before=set(_visible_windows())
+        if cancelled():return _unverified(kind,target,"已停止，未启动浏览器")
+        subprocess.Popen([str(exe),"--user-data-dir="+str(profile),"--no-first-run","--no-default-browser-check","--disable-sync","--disable-extensions","--incognito","--new-window",url],
+                         shell=False,cwd=str(exe.parent))
+        progress("已启动隔离浏览器；等待实际地址回读")
+        def probe():
+            for hwnd in _visible_windows():
+                if hwnd in before or _normalized(window_executable_path(hwnd))!=_normalized(exe):continue
+                if not _browser_profile_pid(hwnd,profile,cancelled):continue
+                value=_browser_address(hwnd,cancelled)
+                if same_url(value,url):return hwnd
+            return None
+        hwnd=_wait_until(probe,cancelled,14)
+        if hwnd:return dict(_window_evidence(kind,target,hwnd,exe,"隔离浏览器实际地址回读符合公开来源 URL；不代表网页视觉内容全部加载。"),profile=str(profile))
+        return dict(_unverified(kind,target,"已请求隔离浏览器打开公开来源，但实际地址未回读；未假报网页打开成功。"),profile=str(profile))
+    path=Path(target)
+    identity=_file_identity(path)
+    if kind=="explorer":
+        parent=path.parent
+        if cancelled():return _unverified(kind,target,"已停止，未请求打开资源管理器")
+        # /select is literal user-verified path, not shell execution.
+        exe=Path(os.environ["SystemRoot"])/"explorer.exe"
+        subprocess.Popen([str(exe),"/select,"+str(path)],shell=False)
+        progress("资源管理器展示文件；等待实际目录核验")
+        hwnd=_wait_until(lambda:_explorer_folder_hwnd(parent,cancelled,path),cancelled,5)
+        if not hwnd and not cancelled():
+            folder_hwnd=_wait_until(lambda:_explorer_folder_hwnd(parent,cancelled),cancelled,5)
+            if folder_hwnd and not cancelled() and _file_identity(path)==identity:
+                progress("目录已核验但选择尚未确认；在同一真实 Shell 视图定位一次")
+                _explorer_select_exact(folder_hwnd,path,cancelled)
+                hwnd=_wait_until(lambda:_explorer_folder_hwnd(parent,cancelled,path),cancelled,6)
+        if hwnd and _file_identity(path)==identity:
+            return _window_evidence(kind,target,hwnd,exe,"已通过 Windows Shell 核验资源管理器实际目录与选中的完整文件路径。")
+        return _unverified(kind,target,"已请求资源管理器定位文件，但未同时核验实际目录与选中文件。")
+    if kind=="vscode":
+        exe=find_code()
+        if not exe or not app_catalog.validate_signed(exe,"Microsoft Corporation"):
+            return _unverified(kind,target,"未找到唯一可信签名的 VS Code")
+    else:
+        exe=app_catalog.document_app(kind)
+        if not exe:return _unverified(kind,target,"未找到唯一可信签名的编辑器")
+    before=set(_editor_windows(path,exe))
+    if before:
+        # Existing identical title cannot prove which physical file was open.
+        return _unverified(kind,target,"编辑器已有同名可见窗口，无法区分文件实际路径；没有重复开启。")
+    if cancelled():return _unverified(kind,target,"已停止，未请求打开编辑器")
+    if kind=="vscode":
+        subprocess.Popen([str(exe),"--new-window",str(path)],shell=False,cwd=str(exe.parent))
+    else:
+        subprocess.Popen([str(exe),str(path)],shell=False,cwd=str(exe.parent))
+    progress("已请求签名编辑器打开确切路径；等待新匹配窗口")
+    def probe():
+        windows=_editor_windows(path,exe)
+        return windows[0] if len(windows)==1 else None
+    hwnd=_wait_until(probe,cancelled,14)
+    if hwnd and _file_identity(path)==identity:
+        return _window_evidence(kind,target,hwnd,exe,"向已验证签名编辑器传入该文件确切路径，并观察到唯一新匹配文档名的可见窗口；文件指纹未变化。")
+    return _unverified(kind,target,"已发出编辑器打开请求，但未取得唯一新匹配窗口或文件已变化；未确认。")
+
+def verified_app_match(name,request,hwnd,expected_path=""):
+    if not hwnd or not U.IsWindowVisible(hwnd):return False
+    exe=window_executable_path(hwnd)
+    if not exe:return False
+    title=_title(hwnd)
+    if not title:return False
+    if expected_path:
+        return _normalized(exe)==_normalized(expected_path)
+    app=(request.get("app") or name).casefold()
+    path=Path(exe);base=path.name.casefold();parts=[x.casefold() for x in path.parts]
+    system=Path(os.environ["SystemRoot"])
+    if app in ("计算器","calculator"):
+        import calculator_local
+        return calculator_local.window_matches(hwnd)
+    if app in ("记事本","notepad"):
+        return base=="notepad.exe" and (path.parent==system/"System32" or "windowsapps" in parts and any(x.startswith("microsoft.windowsnotepad_") for x in parts)) and tasks.title_matches("记事本",title)
+    if app=="文件资源管理器":
+        return path==system/"explorer.exe"
+    # Shell:AppsFolder entries have no trustworthy resolved executable path.
+    # Do not accept a same-name title displayed by an unrelated process.
+    aliases=tasks.APP_ALIASES.get(tasks.normalize_app(name),())
+    return bool(aliases and tasks.normalize_app(path.stem) in aliases and any(tasks.normalize_app(a) in tasks.normalize_app(title) for a in aliases))
+
+def find_verified_app(name,request,expected_path=""):
+    matches=[h for h in _visible_windows() if verified_app_match(name,request,h,expected_path)]
+    return matches[0] if len(matches)==1 else None

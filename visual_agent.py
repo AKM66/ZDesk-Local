@@ -83,7 +83,14 @@ def state_key(targets):
             and label in canonical(u.get("text",""))
             and screen.overlapping_rect(t["rect"],u["rect"]) for u in targets):continue
         labels.setdefault(label,[]).append(t)
-    return _hash(sorted((label,len(screen.control_groups(items))) for label,items in labels.items()))
+    def state_entry(label,items):
+        groups=screen.control_groups(items)
+        # A native selected/toggle/expand change can verify that navigation
+        # changed even when all visible labels stayed identical; never include
+        # values or capture-local IDs in persisted state.
+        states=sorted((str(t.get("selected","")),str(t.get("toggle_state","")),str(t.get("expand_state",""))) for group in groups for t in group[:1] if t.get("source")=="uia" and any(k in t for k in ("selected","toggle_state","expand_state")))
+        return (label,len(groups),states) if states else (label,len(groups))
+    return _hash(sorted(state_entry(label,items) for label,items in labels.items()))
 
 def _has_observation(targets):
     return any(canonical(t.get("text","")) or t.get("source")=="uia" and t.get("focused") for t in targets)
@@ -136,26 +143,68 @@ def visible(targets,goal):
             a,b,c,d=u["rect"]
             if a-4<=x0 and b-4<=y0 and c+4>=x1 and d+4>=y1:return True
         return False
-    return [{"id":t["id"],"label":(nav_label(t.get("text","")) or t.get("text",""))[:75],"role":t.get("role",""),"source":t["source"]} for t in candidates if not redundant(t)]
+    evidence=[]
+    # Relative position is observed data, not suggested model coordinates.
+    # Only show labels that could be selected; duplicates remain separate.
+    for t in candidates:
+        if redundant(t):continue
+        l,r=t["rect"][:2],t["rect"][2:]
+        entry={"id":t["id"],"label":(nav_label(t.get("text","")) or t.get("text",""))[:75],
+               "role":t.get("role",""),"source":t["source"],"center":[(l[0]+r[0])//2,(l[1]+r[1])//2]}
+        if t.get("label_origin")=="help":entry["label_source"]="native_tooltip"
+        if not t.get("text"):entry["label_source"]="unlabeled"
+        if t.get("clipped"):entry["partially_visible"]=True
+        for key in ("selected","toggle_state","expand_state"):
+            if key in t:entry[key]=t[key]
+        evidence.append(entry)
+    return evidence
 
 def mark_regions(frame,box,targets,limit=8):
-    """Unlabeled panel candidates: real regions, not generated pixel guesses.
-    Markers are added only to the local vision image, never to the live window.
+    """Unlabeled native icon and shape candidates, never generated pixel guesses.
+
+    All V markers reference real local observed rectangles. A marker is an
+    image-region preview, not evidence of a safe clickable action. Its native
+    label, if independently found, is represented by its separate U ID.
     """
     crop=frame.crop(box).convert("RGB")
-    draw=ImageDraw.Draw(crop);extra=[]
-    for l,t,r,b in screen.candidate_regions(crop,limit=limit):
-        absolute=(l+box[0],t+box[1],r+box[0],b+box[1])
-        # Skip regions already grounded by a text/control label.
-        if any(l+box[0]<=((x["rect"][0]+x["rect"][2])//2)<=r+box[0] and t+box[1]<=((x["rect"][1]+x["rect"][3])//2)<=b+box[1] for x in targets):
-            continue
-        id="V"+str(len(extra)+1)
-        extra.append({"id":id,"source":"region","role":"visual_candidate","text":"","rect":absolute,"focused":False,"editable":False})
-        draw.rectangle((l,t,r-1,b-1),outline="#ffbd22",width=3)
-        draw.rectangle((l,t,min(l+40,r),min(t+20,b)),fill="#ffbd22")
-        draw.text((l+3,t+2),id,fill="#000000")
+    # Resize first so overlays stay legible even at high DPI.
+    original=crop.size
     crop.thumbnail((960,960),Image.Resampling.LANCZOS)
+    sx,sy=crop.width/original[0],crop.height/original[1]
+    draw=ImageDraw.Draw(crop);extra=[]
+    # Start with unnamed native interactive control bounds; these are more
+    # trustworthy spatial candidates than flat-color visual guesses.
+    native=[t for t in targets if t.get("source")=="uia" and t.get("role") in screen.INTERACTIVE
+            and not t.get("text") and t.get("runtime_id") and not t.get("clipped")]
+    native.sort(key=lambda t:(not t.get("invokable"),(t["rect"][2]-t["rect"][0])*(t["rect"][3]-t["rect"][1])))
+    candidates=[(t["rect"],"native") for t in native]
+    candidates += [((l+box[0],t+box[1],r+box[0],b+box[1]),"shape")
+                   for l,t,r,b in screen.candidate_regions(frame.crop(box),limit=limit*2,include_icons=True)]
+    for rect,origin in candidates:
+        absolute=screen.valid_rect(rect,box)
+        if not absolute:continue
+        # Skip regions that already have an independently readable real
+        # label or identifiably duplicate another region. Do not discard an
+        # adjacent icon because a broad OCR line happens to overlap.
+        cx,cy=(absolute[0]+absolute[2])//2,(absolute[1]+absolute[3])//2
+        if any(x.get("text") and screen.overlapping_rect(absolute,x["rect"],.85) and (
+               absolute[0]<=((x["rect"][0]+x["rect"][2])//2)<=absolute[2]
+               and absolute[1]<=((x["rect"][1]+x["rect"][3])//2)<=absolute[3]
+               or (x["role"]=="word" or x["source"]=="uia") and x["rect"][0]<=cx<=x["rect"][2] and x["rect"][1]<=cy<=x["rect"][3]) for x in targets):continue
+        if any(screen.rect_close(absolute,t["rect"]) and screen.overlapping_rect(absolute,t["rect"],.72) for t in extra):continue
+        id="V"+str(len(extra)+1)
+        extra.append({"id":id,"source":"region","role":"visual_candidate","text":"","rect":absolute,"focused":False,"editable":False,"region_origin":origin})
+        l,t,r,b=(round((absolute[0]-box[0])*sx),round((absolute[1]-box[1])*sy),round((absolute[2]-box[0])*sx),round((absolute[3]-box[1])*sy))
+        if r<=l or b<=t:continue
+        draw.rectangle((l,t,r-1,b-1),outline="#ffbd22",width=2)
+        # Put the numbered tag outside when space is available, never obscure
+        # the icon itself. Keep the label inside image bounds.
+        tx=max(0,min(crop.width-24,l));ty=t-15 if t>=15 else min(crop.height-13,b+2)
+        draw.rectangle((tx,ty,min(tx+23,crop.width-1),min(ty+12,crop.height-1)),fill="#ffbd22")
+        draw.text((tx+2,ty),id,fill="#000000")
+        if len(extra)>=limit:break
     return screen.png_b64(crop),extra
+
 
 def unique_label(targets,label):
     expected=canonical(label)
@@ -202,6 +251,12 @@ def completion_proof(target):
     label=str(target.get("label",""))
     if not label or nav_label(label) or risky(label) or target.get("role") in screen.INTERACTIVE:
         return False
+    if target.get("source")=="region" or target.get("label_source") in ("native_tooltip","unlabeled") or target.get("label_origin") in ("help","unlabeled") or target.get("clipped"):
+        return False
+    # Isolated words such as completed/success are often icon badges or OCR
+    # fragments unrelated to the user's goal; retain explicit status phrases.
+    if canonical(label) in ("已完成","完成","成功","已成功","已通过","completed","complete","success","successful","passed","done"):
+        return False
     if re.search(r"未完成|没完成|未成功|失败|未通过|待完成|进行中|完成后|完成率|成功率|尚需|not\s+(?:yet\s+)?(?:completed?|successful|passed|achieved)|incomplete|failed|remaining|unsuccessful|pending|in progress|success rate|complete(?:d)? after",label,re.I):
         return False
     return bool(re.search(r"已完成|完成成功|任务完成|挑战完成|通关成功|已达成|已通过|成功完成|\b(?:completed|successfully completed|challenge complete|task complete|practice complete|passed|success)\b",label,re.I))
@@ -233,7 +288,7 @@ def fresh_completion_proof(proof,targets,fresh):
     if not expected or not completion_proof(proof):return None
     initial=verified_item(targets,expected);later=verified_item(fresh,expected)
     if not initial or initial["id"]!=proof["id"] and not any(t["id"]==proof["id"] and screen.same_observed_control(t,initial) for t in targets):return None
-    if not later:return None
+    if not later or not screen.same_observed_control(initial,later):return None
     return {"id":later["id"],"label":later["text"],"role":later["role"],"source":later["source"]}
 
 def verify_prompt(goal,targets,proof):
@@ -278,9 +333,16 @@ def action_policy(result,targets,box,goal,vision=False):
     kind=action["action"];t=action.get("evidence",{})
     if screen.goal_excludes_target(goal,t.get("text","")) or screen.goal_excludes_target(goal,action.get("destination_evidence",{}).get("text","")):
         raise ValueError("用户明确禁止此目标操作，未执行")
-    if risky(goal) or risky(t.get("text","")) or risky(result.get("reason","")):action["manual_only"]=True
+    def risky_evidence(e):
+        return any(risky(e.get(k,"")) for k in ("text","native_name","automation_id"))
+    if risky(goal) or risky_evidence(t) or risky_evidence(action.get("destination_evidence",{})) or risky(result.get("reason","")):
+        action["manual_only"]=True
     if kind=="click":
-        if t.get("source")=="region":action["manual_only"]=True
+        if t.get("source")=="region" or t.get("clipped") or t.get("label_origin")=="unlabeled":action["manual_only"]=True
+        # A tooltip-derived label safely locates a native icon only when the
+        # user names that exact control. Inferred navigation is a preview.
+        if t.get("label_origin")=="help" and not screen.goal_supports_target(goal,t.get("text","")):
+            action["manual_only"]=True
         # Ground automatic clicks in a uniquely observed label; graphics-only need user review.
         hit=unique_label(targets,t.get("text","")) if t.get("text") else None
         if not hit or hit["id"]!=t.get("id") and not screen.same_observed_control(hit,t):action["manual_only"]=True
@@ -289,7 +351,7 @@ def action_policy(result,targets,box,goal,vision=False):
         if hit and hit.get("source")=="uia" and hit["id"]!=t.get("id"):
             action=screen.resolve_action(dict(action,target=hit["id"]),targets,box,vision=vision)
             t=action["evidence"]
-        if t and any(u is not t and risky(u.get("text","")) and screen.overlapping_rect(u["rect"],t["rect"]) for u in targets):
+        if t and any(u is not t and risky_evidence(u) and screen.overlapping_rect(u["rect"],t["rect"]) for u in targets):
             action["manual_only"]=True
         if t.get("source")=="ocr" and (not nav_label(t.get("text","")) and not screen.goal_supports_target(goal,t.get("text",""))):
             action["manual_only"]=True

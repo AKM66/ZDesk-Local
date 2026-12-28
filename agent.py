@@ -121,7 +121,7 @@ import mission_local
 import compose_local
 import input_controls
 import file_permissions as permissions
-import general_local, project_local, organize_local, task_progress, diagnostics_local, compound_local, calculator_local
+import general_local, project_local, organize_local, task_progress, diagnostics_local, compound_local, calculator_local, recovery_local, cross_app_local
 try:
     import context_local
 except ImportError:
@@ -530,6 +530,7 @@ def compact_history(a):
 
 def unified_route(goal):
     if status_agent.requested(goal):return "action"
+    if cross_app_local.contains_request(goal):return "action"
     if compound_local.compile_request(goal) is not None or compound_local.model_candidate(goal):return "action"
     fallback=general_local.compile_goal(goal)
     if fallback and fallback.kind in ("screen_read","screen_diagnose"):return "screen"
@@ -565,6 +566,7 @@ class App:
         self.task_context=context_local.TaskContext() if context_local is not None else None
         self.last_task_summary=None
         self.visual_goal=None;self.visual_session=None;self.visual_launch=None
+        self.target_recovery=None;self.capture_retries=0
         self.task_started=None
         self.task_perf=""
         self.replan_count=0
@@ -1016,6 +1018,7 @@ class App:
                 self.visual_goal=None
                 if self.general_goal and self.general_goal.kind in ("app_read","app_visual","current_visual"):self.general_goal=None
         self.visual_session=None;self.visual_launch=None
+        self.target_recovery=None;self.capture_retries=0;self.launch_focus_attempted=False
         self.steps=tasks.parse_steps(tasks.command_text(goal)) if automatic and self.visual_goal is None else None
         self.step_index=0
         self.open_app=None
@@ -1041,6 +1044,14 @@ class App:
         self.preview.config(image="",text="识屏预览将在这里显示")
         self.fill_picker([])
         general=self.general_goal
+        if automatic and not status_agent.requested(goal) and cross_app_local.contains_request(goal):
+            self.visual_goal=None;self.automatic=False
+            plan=cross_app_local.compile_request(goal)
+            if plan is None:
+                self.finish("跨应用任务的完整步骤或输出范围无法安全编译；未执行任何部分。请明确公开资料/本地文件、输出绝对路径及需要打开的应用。",outcome="blocked");return
+            self.log("已核验跨应用计划："+chr(10)+cross_app_local.describe(plan))
+            self.file_worker(self.cross_app_worker,(self.generation,plan),cross_app_local.paths(plan))
+            return
         compound=compound_local.compile_request(goal) if automatic and not status_agent.requested(goal) else None
         if compound:
             self.visual_goal=None;self.automatic=False
@@ -1204,6 +1215,23 @@ class App:
             grant=self.file_grant
             threading.Thread(target=self._general_with_grant,args=(generation,general,plan,grant),daemon=True).start()
         except Exception as exc:self.finish("整理未开始："+str(exc),outcome="blocked")
+    def cross_app_worker(self,generation,plan):
+        latency_local.reset()
+        cancelled=lambda:generation!=self.generation
+        progress=lambda text:self.root.after(0,self.progress,generation,text)
+        generate=lambda request,source,sheet:ask_workflow_content(request,source,sheet,cancelled,max_predict=900)
+        def show(kind,target,stopped):
+            receipt=app_actions.show_verified(kind,target,stopped,progress)
+            if receipt.get("verified") is True:self._record_context("app_launched",kind)
+            return receipt
+        try:
+            result=cross_app_local.run(plan,generate,show,progress,cancelled)
+            if cancelled():return
+            for path in result.outputs:self._record_context("created",path)
+            self.root.after(0,self.system_finished,generation,result.message,latency_local.summary(),result.outcome)
+        except Exception as exc:
+            if not cancelled():self.root.after(0,self.system_finished,generation,"跨应用任务未完成："+str(exc),latency_local.summary(),"failed")
+
     def compound_plan_worker(self,generation,goal):
         latency_local.reset()
         cancelled=lambda:generation!=self.generation
@@ -1326,16 +1354,11 @@ class App:
         def choose(goal,eligible,trace):
             return ask_adaptive_skill(goal,eligible,trace,cancelled=cancelled)
         def open_doc(name,path,cancelled):
-            result=app_catalog.open_document_in(name,path,cancelled)
-            if not result:return ""
-            editor=app_catalog.document_app(name)
-            if not editor:return result
-            deadline=time.monotonic()+12
-            while time.monotonic()<deadline and not cancelled():
-                found=app_actions.document_window(path,editor)
-                if found:return "已实际确认 "+name+" 可见窗口打开该文档："+found[1]
-                time.sleep(.3)
-            return result
+            normalized=tasks.normalize_app(name)
+            kind="wps" if normalized in ("wps","wps文字","wpsoffice","wps办公") else "word" if normalized in ("word","microsoftword") else None
+            if not kind:return "未核验编辑器身份"
+            receipt=app_actions.show_verified(kind,path,cancelled,progress)
+            return ("已实际确认 "+name+" 可见窗口打开该文档："+receipt["message"]) if receipt.get("verified") is True else receipt.get("message","未核验实际窗口")
         try:
             result=mission_local.run(mission,generate,open_doc,choose,progress,cancelled)
             if not result or cancelled():return
@@ -1357,33 +1380,47 @@ class App:
     def visual_launch_worker(self,generation,launch):
         try:
             name,request=launch
+            previous=USER.GetForegroundWindow()
             identity=[]
             result=launch_system(request,lambda:generation!=self.generation,launched=identity)
             if not result:return
             self.root.after(0,self.progress,generation,"已真实发出启动请求："+name+"；等待目标窗口")
-            self.root.after(0,self.visual_launch_wait,generation,name,request,time.monotonic()+60,identity[0] if identity else "")
+            self.root.after(0,self.visual_launch_wait,generation,name,request,time.monotonic()+60,identity[0] if identity else "",previous)
         except Exception as exc:
             self.root.after(0,self.system_finished,generation,"启动目标应用失败："+str(exc))
-    def visual_launch_wait(self,generation,name,request,deadline,expected_path=""):
+    def visual_launch_wait(self,generation,name,request,deadline,expected_path="",previous=None):
         if generation!=self.generation:return
         hwnd=USER.GetForegroundWindow()
-        buf=ctypes.create_unicode_buffer(256)
-        if hwnd:USER.GetWindowTextW(hwnd,buf,256)
-        exe=app_actions.window_executable(hwnd)
-        matched=(tasks.title_matches(request["app"],buf.value) if request["kind"]=="open_builtin" else app_catalog.window_matches(name,buf.value,exe))
-        if expected_path and matched:
-            actual=app_actions.window_executable_path(hwnd)
-            matched=bool(actual and os.path.normcase(os.path.normpath(actual))==os.path.normcase(os.path.normpath(expected_path)))
-        if hwnd and matched and exe and hwnd!=self.own_hwnd and window_pid(hwnd)!=os.getpid():
+        matched=bool(hwnd and hwnd!=self.own_hwnd and window_pid(hwnd)!=os.getpid() and app_actions.verified_app_match(name,request,hwnd,expected_path))
+        if not matched and not getattr(self,"launch_focus_attempted",False) and hwnd in (previous,self.own_hwnd,None,0):
+            target=app_actions.find_verified_app(name,request,expected_path)
+            if target and window_pid(target)!=os.getpid():
+                self.launch_focus_attempted=True
+                backend=recovery_local.NativeWindows()
+                identity=backend.snapshot(target)
+                if identity:
+                    try:
+                        input_controls.request_foreground(target,
+                            is_same_target=lambda:identity.same_handle(backend.snapshot(target)) and app_actions.verified_app_match(name,request,target,expected_path),
+                            get_foreground=backend.foreground,request=backend.request,
+                            allowed_previous={previous,self.own_hwnd},
+                            stopped=lambda:generation!=self.generation or bool(USER.GetAsyncKeyState(0x77)&0x8000))
+                    except input_controls.InputStopped:pass
+                hwnd=USER.GetForegroundWindow()
+                matched=bool(hwnd and hwnd!=self.own_hwnd and window_pid(hwnd)!=os.getpid() and app_actions.verified_app_match(name,request,hwnd,expected_path))
+        if matched:
+            buf=ctypes.create_unicode_buffer(256);USER.GetWindowTextW(hwnd,buf,256)
             self.last_hwnd=hwnd;self.expected_pid=window_pid(hwnd);self.expected_window=window_owner(hwnd)
             self._record_context("app_launched",name)
-            self.chat_append("桌助（真实执行）：已确认目标前台窗口："+buf.value+"\n","assistant")
+            self.chat_append("桌助（真实执行）：已确认目标前台窗口："+buf.value+chr(10),"assistant")
             general=getattr(self,"general_goal",None)
             if general and general.kind=="app_read":
                 self.root.after(650,self.capture_general_read,generation,hwnd,buf.value,general.subject);return
             self.root.after(900,self.take_if_current,generation);return
-        if time.monotonic()<deadline:self.root.after(300,self.visual_launch_wait,generation,name,request,deadline,expected_path)
-        else:self.finish("应用启动请求已发出，但无法确认目标窗口；请切换到该应用再发自主操作指令。")
+        if time.monotonic()<deadline:
+            self.update_task_progress("waiting","等待明确目标应用加载并获得前台；不会抢其他窗口焦点")
+            self.root.after(450,self.visual_launch_wait,generation,name,request,deadline,expected_path,previous)
+        else:self.finish("应用启动请求已发出，但无法确认目标前台窗口；没有对其他窗口发送输入。",outcome="blocked")
     def target_guard(self,generation,hwnd,pid,owner,browser=False):
         def guard():
             if generation!=self.generation or not getattr(self,"task_active",False):return False
@@ -1576,19 +1613,56 @@ class App:
         if not tracker or not self.automatic or not self.visual_session:return
         snap=tracker.request_pause(self.generation)
         if snap:self.publish_progress(snap)
-    def pause_checkpoint(self,generation):
+    def pause_checkpoint(self,generation,label="已在安全步骤边界暂停"):
         tracker=getattr(self,"task_progress",None)
         if not tracker or generation!=self.generation:return False
         already=tracker.snapshot()
-        if not tracker.checkpoint(generation):return False
+        if not tracker.checkpoint(generation,label):return False
         if already and already.phase=="paused":return True
         self._paused_hwnd=self.target
         self._paused_at=time.monotonic()
         self.action=None;self.frame=None;self.observation=None
+        self.targets=[];self.fill_picker([])
         self.run.config(state="disabled")
         self.root.deiconify();self.ui.hide_hud()
         self.publish_progress(tracker.snapshot())
         return True
+    def pause_recovery(self,generation,reason="目标前台切换"):
+        if generation!=self.generation:return
+        tracker=getattr(self,"task_progress",None)
+        if not tracker or not getattr(self,"visual_session",None):
+            self.finish("任务受阻："+reason,outcome="blocked");return
+        snap=tracker.request_pause(generation)
+        if snap:self.publish_progress(snap)
+        if self.pause_checkpoint(generation,"目标窗口切换，等待你继续"):
+            self.log("任务已安全暂停："+reason+"。切回目标窗口，再点击继续；将重新观察，不会重复之前的输入。")
+        else:self.finish("任务受阻："+reason,outcome="blocked")
+    def recovery_gate(self,generation,*,require_ready=False,request_focus=False):
+        rec=getattr(self,"target_recovery",None)
+        if rec is None:return True
+        if generation!=self.generation:return False
+        stopped=lambda:generation!=self.generation or bool(USER.GetAsyncKeyState(0x77)&0x8000)
+        result=rec.poll(own_hwnd=getattr(self,"own_hwnd",None),stopped=stopped)
+        if result.status=="wait" and request_focus:
+            result=rec.request_focus(getattr(self,"own_hwnd",None),stopped=stopped)
+        if result.status=="blocked":
+            self.finish("目标窗口无法可靠恢复："+result.reason,outcome="blocked");return False
+        if result.status=="paused":
+            self.pause_recovery(generation,"实际前台已变化");return False
+        if result.status=="wait":
+            self.update_task_progress("waiting","等待原目标窗口恢复，未派发输入")
+            self.root.after(400,self.take_if_current,generation);return False
+        if result.rebound:
+            identity=rec.identity
+            self.target=identity.hwnd;self.last_hwnd=identity.hwnd
+            self.expected_pid=identity.pid;self.expected_window=identity.root
+            self.action=None;self.frame=None;self.observation=None
+            self.targets=[];self.fill_picker([])
+            self.update_task_progress("replanning","目标窗口已安全重建；丢弃旧坐标并重新识别")
+        if require_ready and result.status!="ready":
+            self.action=None;self.frame=None;self.observation=None
+            self.root.after(100,self.take_if_current,generation);return False
+        return result.status in ("ready","observe")
     def resume_task(self):
         tracker=getattr(self,"task_progress",None)
         if not tracker or not getattr(self,"visual_session",None):return
@@ -1601,11 +1675,15 @@ class App:
         self.set_controls(True)
         self.visual_session.start+=max(0,time.monotonic()-getattr(self,"_paused_at",time.monotonic()))
         self.last_hwnd=getattr(self,"_paused_hwnd",None)
+        recovery=getattr(self,"target_recovery",None)
+        if recovery:recovery.resume()
         self.root.withdraw()
         self.root.after(50,self.check_stop,generation)
         def go():
             if generation!=self.generation:return
             try:
+                if recovery:
+                    self.take_if_current(generation);return
                 self.focus_last_window()
                 hwnd=USER.GetForegroundWindow()
                 if not hwnd or hwnd!=self.last_hwnd or window_pid(hwnd)!=self.expected_pid or window_owner(hwnd)!=self.expected_window:
@@ -1635,6 +1713,7 @@ class App:
         self.automatic=self.resume_auto=False
         self.observation=None
         self.visual_goal=None;self.visual_session=None;self.visual_launch=None
+        self.target_recovery=None;self.capture_retries=0
         self.general_goal=None
         self.action=None
         self.root.deiconify()
@@ -1712,6 +1791,7 @@ class App:
         self.preview.config(image=self.photo,text="")
     def take(self):
         try:
+            if not self.recovery_gate(self.generation,request_focus=True):return
             t=time.perf_counter()
             if self.expected_pid is None:self.focus_last_window()
             self.target=USER.GetForegroundWindow()
@@ -1730,6 +1810,8 @@ class App:
                 exe=app_actions.window_executable(self.target)
                 if not exe:raise RuntimeError("无法确认目标应用身份")
                 self.visual_session=visual_agent.Session(self.visual_goal,exe)
+                self.target_recovery=recovery_local.TargetRecovery.bind(recovery_local.NativeWindows(),self.target,
+                    allow_root_rebuild=bool(getattr(self,"visual_launch",None)))
                 tracker=getattr(self,"task_progress",None)
                 if tracker:
                     snap=tracker.set_resumable(self.generation,True)
@@ -1740,6 +1822,7 @@ class App:
             if self.automatic and app_actions.is_browser(self.target) and mission_local.AI_CONTROL.search(self.target_title):
                 raise RuntimeError("零额度限制：当前是第三方 AI 网页，不自动点击、输入或提交提问；可使用本地千问。")
             self.frame,self.box=screen.grab_frame(self.target)
+            self.capture_retries=0
             if self.observation is not None and self.history:
                 old_hwnd,old_image=self.observation
                 if old_hwnd==self.target:
@@ -1749,7 +1832,15 @@ class App:
             self.size=self.frame.size
             cap=time.perf_counter()-t
         except Exception as e:
-            self.finish("截图失败："+str(e));return
+            rec=getattr(self,"target_recovery",None)
+            if rec and self.recovery_gate(self.generation):
+                retries=getattr(self,"capture_retries",0)
+                if retries<2:
+                    self.capture_retries=retries+1
+                    self.update_task_progress("observing","当前窗口截图暂不可用；限定次数重新读取")
+                    self.root.after(500,self.take_if_current,self.generation);return
+            elif rec:return
+            self.finish("截图失败："+str(e),outcome="blocked");return
         if not self.automatic:
             self.root.deiconify()
             self.render()
@@ -1761,6 +1852,7 @@ class App:
         history=() if step else tuple(self.history)
         threading.Thread(target=self.worker,args=(self.generation,goal,self.target,self.frame,self.box,history,cap,step),daemon=True).start()
     def worker(self,generation,task,hwnd,frame,box,history,cap,step=None):
+        if generation!=self.generation:return
         if getattr(self,"visual_session",None) is not None:
             self.visual_worker(generation,self.visual_session,hwnd,frame,box,history,cap);return
         t=time.perf_counter()
@@ -1837,6 +1929,10 @@ class App:
             timings["UIA/OCR"]=sec
             if cancelled():return
             state=session.state(targets,history[-1].get("observed","") if history else "",settle=True)
+            rec=getattr(self,"target_recovery",None)
+            if rec:
+                if cancelled():return
+                rec.record_observation(hwnd,state)
             if session.observation_notice:self.root.after(0,self.progress,generation,session.observation_notice)
             if session.observation_pending:
                 if not cancelled():self.root.after(500,self.take_if_current,generation)
@@ -1973,6 +2069,7 @@ class App:
     def show(self,generation,result,targets,errors,timings):
         if generation!=self.generation:return
         if self.pause_checkpoint(generation):return
+        if getattr(self,"visual_session",None) is not None and not self.recovery_gate(generation,require_ready=True):return
         self.targets,self.errors=targets,errors
         self.fill_picker(targets)
         self.timing=" | ".join(f"{k} {v:.2f}s" for k,v in timings.items())
@@ -2083,6 +2180,18 @@ class App:
             if USER.GetForegroundWindow()!=self.target:raise RuntimeError("执行前目标焦点已改变")
             if USER.GetAsyncKeyState(0x77)&0x8000:self.finish("已通过 F8 停止。");return
             self.observation=(self.target,self.frame.crop(self.box))
+            rec=getattr(self,"target_recovery",None)
+            if rec:
+                import hashlib
+                # Canonical action identity (not a timestamp). Keep only a
+                # bounded hash in the task-local no-replay journal.
+                action_id={k:action[k] for k in ("action","text","keys","amount","duration_ms") if k in action}
+                ev=result.get("evidence",{})
+                action_id["target"]=str(ev.get("automation_id") or visual_agent.canonical(ev.get("text","")) or ev.get("runtime_id") or result.get("target",""))
+                de=result.get("destination_evidence",{})
+                action_id["destination"]=str(de.get("automation_id") or visual_agent.canonical(de.get("text","")) or de.get("runtime_id") or result.get("destination",""))
+                sig=hashlib.sha256(json.dumps(action_id,ensure_ascii=False,sort_keys=True).encode()).hexdigest()
+                rec.mark_attempt(sig)
             self.perform_current(result)
             if getattr(self,"visual_session",None) is not None:
                 if result.get("manual_only"):self.visual_session.manual_used=True
@@ -2102,7 +2211,12 @@ class App:
                 self.root.after(350,self.take_if_current,self.generation)
             else:self.finish("界面持续变化，已安全停止："+str(e))
         except Exception as e:
-            self.finish(f"自动执行已停止（执行 {len(self.history)} 步）：{e}\n"+self.detail)
+            rec=getattr(self,"target_recovery",None)
+            if rec:
+                r=rec.poll(own_hwnd=getattr(self,"own_hwnd",None))
+                if r.status=="paused":
+                    self.pause_recovery(self.generation,"上一动作可能部分派发，恢复后仅观察，不重复");return
+            self.finish(f"自动执行已停止（执行 {len(self.history)} 步）：{e}"+chr(10)+self.detail)
     def approve(self):
         if not self.action:return
         if self.goal.get("1.0","end").strip()!=self.task:

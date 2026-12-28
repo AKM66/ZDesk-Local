@@ -2,6 +2,7 @@
 import base64
 import ctypes
 import io
+import gzip
 import json
 import math
 import os
@@ -48,9 +49,19 @@ def helper_command():
     if not script.exists() and getattr(sys, "frozen", False):
         script = Path(sys.executable).resolve().with_name("screen_probe.ps1")
     code = script.read_text(encoding="utf-8-sig")
-    # Static local helper; input is sent via stdin, never command-line arguments.
-    return ["powershell.exe", "-NoLogo", "-NoProfile", "-NonInteractive", "-EncodedCommand",
-            base64.b64encode(code.encode("utf-16-le")).decode("ascii")]
+    # Static trusted source only. Compress the embedded helper if its UTF-16
+    # Base64 argument would approach Windows' 32767-character process limit.
+    # Screenshot and control evidence are always JSON over stdin, never code.
+    encoded=base64.b64encode(code.encode("utf-16-le")).decode("ascii")
+    if len(encoded)>28000:
+        compressed=base64.b64encode(gzip.compress(code.encode("utf-8"),mtime=0)).decode("ascii")
+        bootstrap=("$m=[IO.MemoryStream]::new([Convert]::FromBase64String('"+compressed+"'));"
+                   "$g=[IO.Compression.GZipStream]::new($m,[IO.Compression.CompressionMode]::Decompress);"
+                   "$r=[IO.StreamReader]::new($g,[Text.UTF8Encoding]::new($false));"
+                   "try{$code=$r.ReadToEnd()}finally{$r.Dispose();$g.Dispose();$m.Dispose()};"
+                   "& ([ScriptBlock]::Create($code))")
+        encoded=base64.b64encode(bootstrap.encode("utf-16-le")).decode("ascii")
+    return ["powershell.exe", "-NoLogo", "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded]
 
 def probe(hwnd, cropped_image=None):
     payload = {"hwnd": int(hwnd or 0)}
@@ -72,7 +83,13 @@ def invoke_native(hwnd,evidence):
     """Dispatch only a re-resolved, visible, same-window InvokePattern. Never retry uncertain dispatch."""
     if evidence.get("source")!="uia" or not evidence.get("invokable") or not evidence.get("runtime_id"):
         raise ValueError("没有稳定的本地 UIA 调用目标")
-    payload={"hwnd":int(hwnd),"invoke":{"runtime_id":evidence["runtime_id"],"text":evidence["text"],"rect":list(evidence["rect"])}}
+    if evidence.get("clipped"):raise StaleControl("控件仅部分可见，需重新观察完整控件")
+    want={"runtime_id":evidence["runtime_id"],"text":evidence["text"],"rect":list(evidence["rect"]),
+          "native_name":evidence.get("native_name",evidence["text"]),
+          "label_origin":evidence.get("label_origin","name")}
+    for key in ("process_id","native_role","automation_id"):
+        if key in evidence:want[key]=evidence[key]
+    payload={"hwnd":int(hwnd),"invoke":want}
     try:
         proc=subprocess.run(helper_command(),input=json.dumps(payload,ensure_ascii=False),text=True,encoding="utf-8",capture_output=True,timeout=8,creationflags=getattr(subprocess,"CREATE_NO_WINDOW",0))
         if proc.returncode:raise RuntimeError("UIA 调用结果不明确，未重试")
@@ -120,6 +137,10 @@ def same_observed_control(a,b):
     if a.get("source")==b.get("source")=="uia":
         ra,rb=a.get("runtime_id"),b.get("runtime_id")
         if ra and rb and ra!=rb:return False
+        for key in ("process_id","automation_id","native_role"):
+            if a.get(key) and b.get(key) and a[key]!=b[key]:return False
+        # Distinct provider elements with stable IDs must never be collapsed.
+        if bool(ra)!=bool(rb) and a.get("automation_id")!=b.get("automation_id"):return False
         return rect_close(a["rect"],b["rect"]) and overlapping_rect(a["rect"],b["rect"])
     return overlapping_rect(a["rect"],b["rect"])
 
@@ -141,7 +162,9 @@ def merge_ocr_cjk(items):
     # WinRT can split each Chinese character into an independent word.
     # Merge adjacent CJK-only words on the same line while retaining originals.
     cjk = re.compile(r"^[\u3400-\u9fff]+$")
-    words = [x for x in items if x.get("role") == "word"]
+    # Keep only sane rectangles. The native OCR line identifier prevents
+    # accidentally merging separate columns, even if they are very close.
+    words = [x for x in items if x.get("role") == "word" and isinstance(x.get("rect"),list) and len(x["rect"])==4]
     words.sort(key=lambda x: (x["rect"][1]//18, x["rect"][0]))
     merged=[]
     for left in words:
@@ -151,12 +174,13 @@ def merge_ocr_cjk(items):
         for _ in range(10):
             h=max(1,r[3]-r[1])
             nxt = [w for w in words if cjk.fullmatch(canonical(w["text"])) and
+                   (left.get("line_id") is None or w.get("line_id")==left.get("line_id")) and
                    0 <= w["rect"][0]-r[2] <= h*0.65 and
                    abs((w["rect"][1]+w["rect"][3])/2-(r[1]+r[3])/2) <= h*0.45]
             if not nxt: break
             w=min(nxt,key=lambda a:a["rect"][0])
             text+=w["text"]; r=[r[0],min(r[1],w["rect"][1]),w["rect"][2],max(r[3],w["rect"][3])]
-            merged.append({"source":"ocr","role":"phrase","text":text,"rect":r})
+            merged.append({"source":"ocr","role":"phrase","text":text,"rect":r,"line_id":left.get("line_id")})
     return merged
 
 def make_targets(data, box):
@@ -168,12 +192,12 @@ def make_targets(data, box):
         for obj in items[:(140 if source=="uia" else 220)]:
             label=str(obj.get("text","")).strip()[:100]
             role=str(obj.get("role",""))[:30]
-            if not label and not (source=="uia" and role in ("Edit","Document")):
+            if not label and not (source=="uia" and (role in ("Edit","Document") or role in INTERACTIVE and obj.get("runtime_id"))):
                 continue
             r=obj.get("rect")
             if source=="ocr" and isinstance(r,list) and len(r)==4:
                 r=[r[0]+box[0],r[1]+box[1],r[2]+box[0],r[3]+box[1]]
-            r=valid_rect(r,box)
+            raw_rect=r;r=valid_rect(r,box)
             if not r: continue
             entry=dict(source=source,text=label,role=role,rect=r,focused=bool(obj.get("focused",False)),editable=bool(obj.get("editable",role=="Edit")))
             if source=="uia":
@@ -182,9 +206,20 @@ def make_targets(data, box):
                     entry["runtime_id"]=runtime
                 entry["invokable"]=bool(obj.get("invokable",False))
                 entry["automation_id"]=str(obj.get("automation_id",""))[:80]
+                origin=obj.get("label_origin","name")
+                entry["label_origin"]=origin if origin in ("name","help","unlabeled") else "name"
+                entry["native_name"]=str(obj.get("native_name",label))[:100].strip()
+                if obj.get("native_role"):entry["native_role"]=str(obj["native_role"])[:40]
+                if type(obj.get("process_id")) is int and obj["process_id"]>0:entry["process_id"]=obj["process_id"]
+                if type(obj.get("selected")) is bool:entry["selected"]=obj["selected"]
+                if obj.get("toggle_state") in ("On","Off","Indeterminate"):entry["toggle_state"]=obj["toggle_state"]
+                if obj.get("expand_state") in ("Expanded","Collapsed","PartiallyExpanded","LeafNode"):entry["expand_state"]=obj["expand_state"]
+                # Never use a clipped native control's center as an automatic hit.
+                if raw_rect is not None and any(abs(float(a)-b)>2 for a,b in zip(raw_rect,r)):entry["clipped"]=True
                 if entry["focused"] and entry["editable"]:
                     entry["value"]=str(obj.get("value",""))[:300]
                     entry["value_known"]=bool(obj.get("value_known",False))
+            if source=="ocr" and type(obj.get("line_id")) is int:entry["line_id"]=obj["line_id"]
             if any(canonical(label)==canonical(t["text"]) and rect_close(entry["rect"],t["rect"]) and same_observed_control(entry,t) and t["source"]==source for t in all_items):
                 continue
             all_items.append(entry)
@@ -192,7 +227,7 @@ def make_targets(data, box):
         if len(all_items)>=MAX_TARGETS:break
     return [dict(t,id=("U" if t["source"]=="uia" else "O")+str(i+1)) for i,t in enumerate(all_items)]
 
-def candidate_regions(image, limit=6):
+def candidate_regions(image, limit=6, include_icons=False):
     """Find compact flat-color panels (common buttons/tabs) at low resolution.
     OCR is run on these regions at higher resolution, rather than attempting
     to infer text from colors or guessing coordinates.
@@ -200,7 +235,7 @@ def candidate_regions(image, limit=6):
     small=image.copy()
     small.thumbnail((340,240),Image.Resampling.BILINEAR)
     small=small.quantize(colors=20)
-    w,h=small.size; pixels=list(small.getdata()); visited=bytearray(w*h)
+    w,h=small.size; pixels=list(small.get_flattened_data() if hasattr(small,"get_flattened_data") else small.getdata()); visited=bytearray(w*h)
     scale_x=image.width/w;scale_y=image.height/h
     candidates=[]
     for i in range(w*h):
@@ -215,21 +250,29 @@ def candidate_regions(image, limit=6):
                     visited[k]=1;stack.append(k)
         rw=right-left+1;rh=bottom-top+1
         pw=rw*scale_x;ph=rh*scale_y
-        if not (35<=pw<=image.width*.75 and 16<=ph<=image.height*.4 and 1.2<=pw/ph<=15 and count>=rw*rh*.45):continue
-        pad=max(4,round(ph*.17))
+        fill=count/(rw*rh)
+        panel=(24<=pw<=image.width*.75 and 16<=ph<=image.height*.4 and .75<=pw/ph<=15 and fill>=.45)
+        glyph=(include_icons and 14<=pw<=min(125,image.width*.3) and 14<=ph<=min(125,image.height*.3)
+               and .55<=pw/ph<=1.8 and .13<=fill<=.95)
+        if not panel and not glyph:continue
+        pad=max(4,round(ph*.17 if panel else ph*.3))
         r=(max(0,round(left*scale_x)-pad),max(0,round(top*scale_y)-pad),
            min(image.width,round((right+1)*scale_x)+pad),min(image.height,round((bottom+1)*scale_y)+pad))
-        candidates.append((count,r))
+        # Large panels often contain a whole form, not a button. Keep compact
+        # candidates competitive so the limited list does not miss icons.
+        score=(1.6 if glyph else 1.0)*math.sqrt(count)*(1.0+min(1.0,fill))/(1.0+(pw*ph)/(image.width*image.height*.06+1))
+        candidates.append((score,r))
     candidates.sort(reverse=True)
     out=[]
     for _,r in candidates:
-        if not any(rect_close(r,x) for x in out):out.append(r)
+        if not any(rect_close(r,x) and overlapping_rect(r,x,.72) for x in out):out.append(r)
         if len(out)>=limit:break
     return out
 
 def region_ocr(crop):
     regions=candidate_regions(crop)
-    def read_region(box):
+    def read_region(pair):
+        ordinal,box=pair
         x0,y0,x1,y1=box
         patch=crop.crop(box)
         scale=max(1,min(3,180/patch.height,2000/patch.width))
@@ -243,10 +286,14 @@ def region_ocr(crop):
             if not isinstance(r,list) or len(r)!=4:continue
             if item.get("role")=="line":
                 item=dict(item,role="region")
-            result.append(dict(item,rect=[round(r[0]/sx)+x0,round(r[1]/sy)+y0,round(r[2]/sx)+x0,round(r[3]/sy)+y0]))
+            r2=[round(r[0]/sx)+x0,round(r[1]/sy)+y0,round(r[2]/sx)+x0,round(r[3]/sy)+y0]
+            if valid_rect(r2,box):
+                item=dict(item)
+                if type(item.get("line_id")) is int:item["line_id"]=(ordinal+1)*10000+item["line_id"] # crop-local line IDs must not bridge crops
+                result.append(dict(item,rect=r2))
         return result
     with ThreadPoolExecutor(max_workers=3) as pool:
-        return [item for batch in pool.map(read_region,regions) for item in batch]
+        return [item for batch in pool.map(read_region,enumerate(regions)) for item in batch]
 
 def inspect_frame(hwnd, image, box, only_uia=False, deep=False):
     st=time.perf_counter()
@@ -359,13 +406,27 @@ def goal_supports_target(goal, label):
     if goal_excludes_target(goal,label):return False
     return any(term and term in g for term in terms)
 
-def select_targets(goal, targets, limit=32):
+def select_targets(goal,targets,limit=32):
     g=canonical(goal)
     def rank(t):
-        s=canonical(t["text"])
-        match=bool(s and s in g) or bool(g and g in s)
-        return (int(match),int(t["focused"]),int(t["source"]=="uia" and t["role"] in INTERACTIVE),int(t["source"]=="ocr" and t["role"]=="phrase"))
-    return sorted(targets,key=rank,reverse=True)[:limit]
+        label=canonical(t.get("text",""))
+        match=bool(label and any(x in g for x in _target_terms(label))) or bool(g and g in label)
+        native=t.get("source")=="uia" and t.get("role") in INTERACTIVE
+        return (int(match),int(t.get("focused",False)),int(native and bool(t.get("invokable") and t.get("runtime_id"))),
+                int(native),int(not t.get("clipped")),int(t.get("role") in ("region","phrase","line")),int(bool(label)))
+    # Same exact label and physical control may be reported by UIA and OCR.
+    # Group aliases with agreeing geometry, but retain genuinely distinct
+    # locations so the planner cannot confuse a duplicate label with uniqueness.
+    groups={}
+    for t in targets:
+        label=canonical(t.get("text",""))
+        groups.setdefault(min(_target_terms(label)) if label else "#"+str(t["id"]),[]).append(t)
+    ranked=[]
+    for items in groups.values():
+        for group in control_groups(items):
+            ranked.append(max(group,key=rank))
+    return sorted(ranked,key=rank,reverse=True)[:limit]
+
 
 def target_payload(goal,targets):
     items=select_targets(goal,targets)
@@ -435,13 +496,13 @@ def evidence_answer(question, targets):
     return "\n".join(answers) if answers else None
 
 def focused_edit(targets):
-    return any(t["source"]=="uia" and t.get("editable",t["role"]=="Edit") and t["focused"] for t in targets)
+    return unique_observed_control([t for t in targets if t["source"]=="uia" and t.get("editable",t["role"]=="Edit") and t["focused"]]) is not None
 
 
 def focused_empty_edit(targets):
     """Confirmed blank field, not simply a provider that does not expose ValuePattern."""
-    return any(t.get("source")=="uia" and t.get("editable") and t.get("focused")
-               and t.get("value_known") and not t.get("value","").strip() for t in targets)
+    fields=[t for t in targets if t.get("source")=="uia" and t.get("editable") and t.get("focused")]
+    return bool(fields and unique_observed_control(fields) and all(t.get("value_known") and not t.get("value","").strip() for t in fields))
 
 def vision_image(image, box, limit=896):
     crop=image.crop(box)
@@ -461,6 +522,11 @@ def resolve_action(result, targets, box, vision=False):
             r=found["rect"]
             action["x"],action["y"]=(r[0]+r[2])//2,(r[1]+r[3])//2
             action["evidence"] = found
+            if found.get("source")=="region" or found.get("label_origin")=="unlabeled" or found.get("clipped"):
+                action["manual_only"]=True
+            if kind in ("click","double_click","right_click","drag") and found.get("text"):
+                same_label=[t for t in targets if canonical(t.get("text","")) in _target_terms(found["text"]) and (t["source"]=="ocr" or t["role"] in INTERACTIVE)]
+                if len(control_groups(same_label))!=1:action["manual_only"]=True
             if kind=="drag":
                 dest=next((t for t in targets if t["id"]==action.get("destination")),None)
                 if not dest:raise ValueError("拖拽必须选择真实的起点和终点目标")
@@ -476,6 +542,7 @@ def resolve_action(result, targets, box, vision=False):
             action["x"]=x0+min(x1-x0-1,round(x*(x1-x0-1)/1000))
             action["y"]=y0+min(y1-y0-1,round(y*(y1-y0-1)/1000))
             action["manual_only"]=True
+            action["unverified_coordinates"]=True
         else:
             raise ValueError("模型未选择有效控件 ID，拒绝猜测像素坐标")
     elif kind=="type":
@@ -500,7 +567,17 @@ def screen_still_matches(old, new, action):
         box=(max(0,x-30),max(0,y-30),min(old.width,x+30),min(old.height,y+30))
     if box[2]<=box[0] or box[3]<=box[1]:return False
     diff=ImageChops.difference(old.crop(box).convert("RGB"),new.crop(box).convert("RGB"))
-    changed=sum(ImageStat.Stat(diff).mean)/3>14
+    def changed_region(d):
+        if sum(ImageStat.Stat(d).mean)/3>14:return True
+        # A tiny high-contrast changed glyph should stop a stale click even
+        # when its mean over a large button is low. Ignore individual pixels.
+        if d.width<16 or d.height<16:return False
+        for i in range(4):
+            for j in range(4):
+                patch=d.crop((i*d.width//4,j*d.height//4,(i+1)*d.width//4,(j+1)*d.height//4))
+                if sum(ImageStat.Stat(patch).mean)/3>28:return True
+        return False
+    changed=changed_region(diff)
     if changed:return False
     if action.get("action")=="drag":
         dest=action.get("destination_evidence",{}).get("rect")
@@ -508,5 +585,5 @@ def screen_still_matches(old, new, action):
         r=(max(0,dest[0]),max(0,dest[1]),min(old.width,dest[2]),min(old.height,dest[3]))
         if r[2]<=r[0] or r[3]<=r[1]:return False
         delta=ImageChops.difference(old.crop(r).convert("RGB"),new.crop(r).convert("RGB"))
-        return sum(ImageStat.Stat(delta).mean)/3<=14
+        return not changed_region(delta)
     return True

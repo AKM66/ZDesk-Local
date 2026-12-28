@@ -1,4 +1,4 @@
-﻿$ErrorActionPreference = 'Stop'
+$ErrorActionPreference = 'Stop'
 [Console]::InputEncoding = [Text.UTF8Encoding]::new($false)
 [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
 $req = [Console]::In.ReadToEnd() | ConvertFrom-Json
@@ -39,7 +39,17 @@ public static class ZDeskForeground {
         if ($cur.IsOffscreen -or $cur.IsPassword -or -not $cur.IsEnabled) { throw 'UIA control is not available' }
         $name=[string]$cur.Name
         $name=$name.Substring(0,[Math]::Min(100,$name.Length)).Trim()
-        if ($name -cne [string]$want.text) { throw 'UIA control label changed' }
+        if ($name -cne [string]$want.native_name) { throw 'UIA accessible name changed' }
+        if ($want.process_id -and $cur.ProcessId -ne [int]$want.process_id) { throw 'UIA provider process changed' }
+        if ($want.native_role -and ($cur.ControlType.ProgrammaticName -replace '^ControlType.','') -cne [string]$want.native_role) { throw 'UIA control type changed' }
+        if ($want.automation_id -ne $null) {
+            $aid=[string]$cur.AutomationId
+            if ($aid.Substring(0,[Math]::Min(80,$aid.Length)) -cne [string]$want.automation_id) { throw 'UIA automation ID changed' }
+        }
+        if ($want.label_origin -eq 'help') {
+            $help=[string]$cur.HelpText
+            if ($help.Trim() -cne [string]$want.text) { throw 'UIA help label changed' }
+        } elseif ($want.label_origin -ne 'unlabeled' -and $name -cne [string]$want.text) { throw 'UIA control label changed' }
         $rect=$cur.BoundingRectangle
         $old=@($want.rect)
         if($old.Count -ne 4 -or [Math]::Abs($rect.Left-[double]$old[0]) -gt 12 -or
@@ -73,7 +83,8 @@ try {
             $e = $queue.Dequeue(); $seen++
             try {
                 $c = $e.Current
-                $role = $c.ControlType.ProgrammaticName -replace '^ControlType.',''
+                $nativeRole = $c.ControlType.ProgrammaticName -replace '^ControlType.',''
+                $role=$nativeRole
                 # Legacy WinForms providers can expose actual native buttons as Pane.
                 if ($role -in @('Pane','Custom')) {
                     $cls = [string]$c.ClassName
@@ -87,10 +98,17 @@ try {
                         } catch {}
                     }
                 }
-                $name = [string]$c.Name
+                $name = ([string]$c.Name).Trim()
                 if ($controls -contains $role -and -not $c.IsOffscreen -and -not $c.IsPassword -and $c.IsEnabled) {
+                    $label=$name.Trim();$origin='name'
+                    if (-not $label -and $role -notin @('Text','Document','Edit')) {
+                        try { $help=([string]$c.HelpText).Trim() } catch { $help='' }
+                        if ($help.Length -gt 0 -and $help.Length -le 100 -and $help -notmatch '[\x00-\x1f]') {
+                            $label=$help;$origin='help'
+                        } else { $origin='unlabeled' }
+                    }
                     $b=$c.BoundingRectangle
-                    if (-not $b.IsEmpty -and $b.Width -gt 2 -and $b.Height -gt 2 -and ($name.Length -gt 0 -or $role -in @('Edit','Document'))) {
+                    if (-not $b.IsEmpty -and $b.Width -gt 2 -and $b.Height -gt 2 -and ($label.Length -gt 0 -or $role -notin @('Text'))) {
                         $editable=$false
                         if ($role -in @('Edit','Document')) {
                             try {
@@ -109,7 +127,12 @@ try {
                                 elseif($e.TryGetCurrentPattern([Windows.Automation.TextPattern]::Pattern,[ref]$tp)){ $value=[string]$tp.DocumentRange.GetText(300); $valueKnown=$true }
                             } catch {}
                         }
-                        $uia.Add([ordered]@{source='uia';text=$name.Substring(0,[Math]::Min(100,$name.Length));role=$role;rect=@([int]$b.Left,[int]$b.Top,[int]$b.Right,[int]$b.Bottom);focused=[bool]$c.HasKeyboardFocus;editable=$editable;runtime_id=$runtime;invokable=[bool]$invokable;automation_id=$automationId.Substring(0,[Math]::Min(80,$automationId.Length));value=$value.Substring(0,[Math]::Min(300,$value.Length));value_known=[bool]$valueKnown})
+                        # Native selection and toggle changes are observable even without label changes.
+                        $selected=$null;$toggle='';$expanded=''
+                        try {$p=$null;if($e.TryGetCurrentPattern([Windows.Automation.SelectionItemPattern]::Pattern,[ref]$p)){$selected=[bool]$p.Current.IsSelected}}catch{}
+                        try {$p=$null;if($e.TryGetCurrentPattern([Windows.Automation.TogglePattern]::Pattern,[ref]$p)){$toggle=[string]$p.Current.ToggleState}}catch{}
+                        try {$p=$null;if($e.TryGetCurrentPattern([Windows.Automation.ExpandCollapsePattern]::Pattern,[ref]$p)){$expanded=[string]$p.Current.ExpandCollapseState}}catch{}
+                        $uia.Add([ordered]@{source='uia';text=$label.Substring(0,[Math]::Min(100,$label.Length));native_name=$name.Substring(0,[Math]::Min(100,$name.Length)).Trim();label_origin=$origin;native_role=$nativeRole;process_id=[int]$c.ProcessId;selected=$selected;toggle_state=$toggle;expand_state=$expanded;role=$role;rect=@([int]$b.Left,[int]$b.Top,[int]$b.Right,[int]$b.Bottom);focused=[bool]$c.HasKeyboardFocus;editable=$editable;runtime_id=$runtime;invokable=[bool]$invokable;automation_id=$automationId.Substring(0,[Math]::Min(80,$automationId.Length));value=$value.Substring(0,[Math]::Min(300,$value.Length));value_known=[bool]$valueKnown})
                     }
                 }
                 $child=$walker.GetFirstChild($e)
@@ -145,7 +168,9 @@ try {
             $bmp=Await-Result ($dec.GetSoftwareBitmapAsync()) ([Windows.Graphics.Imaging.SoftwareBitmap])
             try {
                 $result=Await-Result ($engine.RecognizeAsync($bmp)) ([Windows.Media.Ocr.OcrResult])
+                $lineIndex=0
                 foreach ($line in $result.Lines) {
+                    $lineIndex++
                     $words=@($line.Words)
                     if ($words.Count -eq 0) { continue }
                     $left=[double]::MaxValue; $top=[double]::MaxValue; $right=0.0; $bottom=0.0
@@ -154,11 +179,11 @@ try {
                         $left=[Math]::Min($left,$b.X); $top=[Math]::Min($top,$b.Y)
                         $right=[Math]::Max($right,$b.X+$b.Width); $bottom=[Math]::Max($bottom,$b.Y+$b.Height)
                         if ($ocr.Count -lt 200 -and $word.Text.Length -gt 0) {
-                            $ocr.Add([ordered]@{source='ocr';text=[string]$word.Text;role='word';rect=@([int]$b.X,[int]$b.Y,[int]($b.X+$b.Width),[int]($b.Y+$b.Height))})
+                            $ocr.Add([ordered]@{source='ocr';text=[string]$word.Text;role='word';line_id=$lineIndex;rect=@([int]$b.X,[int]$b.Y,[int]($b.X+$b.Width),[int]($b.Y+$b.Height))})
                         }
                     }
                     if ($words.Count -gt 1 -and $ocr.Count -lt 220 -and $line.Text.Length -le 80) {
-                        $ocr.Add([ordered]@{source='ocr';text=[string]$line.Text;role='line';rect=@([int]$left,[int]$top,[int]$right,[int]$bottom)})
+                        $ocr.Add([ordered]@{source='ocr';text=[string]$line.Text;role='line';line_id=$lineIndex;rect=@([int]$left,[int]$top,[int]$right,[int]$bottom)})
                     }
                     if ($ocr.Count -ge 220) { break }
                 }
