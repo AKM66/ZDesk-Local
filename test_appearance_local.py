@@ -116,4 +116,48 @@ class AppearanceTests(unittest.TestCase):
                     self.assertEqual((root.winfo_x(),root.winfo_y()),(123,87),repr(a.load(path)))
                     self.assertEqual((a.load(path).x,a.load(path).y),(123,87))
                 finally:root.destroy()
+    def test_opacity_legacy_and_bounds(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path=Path(tmp)/"appearance.json"
+            path.write_text(json.dumps({"x":30,"y":70,"background":"#19222f","accent":"#8ad5ff"}),encoding="utf-8")
+            old=a.load(path)
+            self.assertEqual((old.x,old.y,old.opacity),(30,70,96))
+            for v in (20,65,100):
+                new=a.Appearance(30,70,old.background,old.accent,v)
+                a.save(new,path);self.assertEqual(a.load(path),new)
+            for v in (0,19,101,True,65.5,"65"):
+                with self.assertRaises(ValueError):a.Appearance(opacity=v).checked()
+    def test_opacity_preview_cancel_apply_and_restart(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path=Path(tmp)/"appearance.json"
+            a.save(a.Appearance(30,70,opacity=80),path)
+            root=tk.Tk();root.withdraw()
+            with patch.object(a,"config_path",return_value=path),patch.object(ui,"GlobalHotkey"),patch.object(ui,"TrayIcon"):
+                try:
+                    overlay=ui.Overlay(MagicMock(),root)
+                    self.assertAlmostEqual(float(root.attributes("-alpha")),0.8,delta=.01)
+                    def controls(w):
+                        for child in w.winfo_children():
+                            yield child
+                            yield from controls(child)
+                    overlay.appearance_settings()
+                    items=list(controls(overlay.settings_window))
+                    next(w for w in items if isinstance(w,tk.Scale)).set(44)
+                    root.update_idletasks()
+                    self.assertAlmostEqual(float(root.attributes("-alpha")),0.44,delta=.01)
+                    next(w for w in items if isinstance(w,ttk.Button) and w.cget("text")=="取消").invoke()
+                    self.assertEqual(a.load(path).opacity,80)
+                    self.assertAlmostEqual(float(root.attributes("-alpha")),0.8,delta=.01)
+                    overlay.appearance_settings();items=list(controls(overlay.settings_window))
+                    next(w for w in items if isinstance(w,tk.Scale)).set(55)
+                    next(w for w in items if isinstance(w,ttk.Button) and w.cget("text")=="应用").invoke()
+                    self.assertIsNone(overlay.settings_window)
+                    self.assertEqual(a.load(path).opacity,55)
+                    self.assertAlmostEqual(float(root.attributes("-alpha")),0.55,delta=.01)
+                    overlay.appearance_settings();items=list(controls(overlay.settings_window))
+                    next(w for w in items if isinstance(w,ttk.Button) and w.cget("text")=="恢复默认").invoke()
+                    next(w for w in items if isinstance(w,ttk.Button) and w.cget("text")=="应用").invoke()
+                    self.assertEqual(a.load(path).opacity,96)
+                    self.assertAlmostEqual(float(root.attributes("-alpha")),0.96,delta=.01)
+                finally:root.destroy()
 if __name__=="__main__":unittest.main()

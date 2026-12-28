@@ -6,6 +6,9 @@ import file_permissions as permissions
 
 DEFAULT_BG="#19222f"
 DEFAULT_ACCENT="#8ad5ff"
+DEFAULT_OPACITY=96
+MIN_OPACITY=20
+MAX_OPACITY=100
 TRANSPARENT="#010203"
 
 def rgb(value):
@@ -42,11 +45,14 @@ class Appearance:
     y:int|None=None
     background:str=DEFAULT_BG
     accent:str=DEFAULT_ACCENT
+    opacity:int=DEFAULT_OPACITY
     def checked(self):
         if any(v is not None and (type(v) is not int or abs(v)>10**9) for v in (self.x,self.y)):
             raise ValueError("X、Y 必须为整数坐标")
         rgb(self.background);rgb(self.accent)
-        return Appearance(self.x,self.y,self.background.lower(),self.accent.lower())
+        if type(self.opacity) is not int or not MIN_OPACITY<=self.opacity<=MAX_OPACITY:
+            raise ValueError("不透明度必须为 20% 至 100% 的整数")
+        return Appearance(self.x,self.y,self.background.lower(),self.accent.lower(),self.opacity)
 
 def config_path():return permissions.state_root()/"appearance.json"
 def _safe(path):
@@ -65,7 +71,7 @@ def load(path=None):
         if path.stat().st_size>4096:return Appearance()
         data=json.loads(path.read_text(encoding="utf-8"))
         if not isinstance(data,dict):return Appearance()
-        return Appearance(**{k:data[k] for k in ("x","y","background","accent") if k in data}).checked()
+        return Appearance(**{k:data[k] for k in ("x","y","background","accent","opacity") if k in data}).checked()
     except (OSError,ValueError,TypeError):return Appearance()
 def save(settings,path=None):
     settings=settings.checked()

@@ -90,7 +90,7 @@ class Overlay:
         root.attributes("-topmost",True)
         try:
             root.attributes("-transparentcolor",KEY)
-            root.attributes("-alpha",0.96)
+            root.attributes("-alpha",self.appearance.opacity/100)
         except tk.TclError:root.configure(bg=self.color(BG))
         x=(root.winfo_screenwidth()-self.width)//2
         x=self.appearance.x if self.appearance.x is not None else x
@@ -481,6 +481,8 @@ class Overlay:
             self.root.after(1000,self.check_screen_bounds)
         except tk.TclError:pass
     def apply_appearance(self,settings):
+        settings=settings.checked()
+        self.root.attributes("-alpha",settings.opacity/100)
         old=self.palette;self.appearance=settings;self.palette=appearance.Palette(settings)
         # All app-owned widgets, never other applications. Map each option from
         # the previous palette, including unshown history and details panels.
@@ -533,8 +535,13 @@ class Overlay:
         pane=tk.Frame(win,bg="#182331",padx=20,pady=17);pane.pack(fill="both",expand=True)
         def label(text,**kw):
             return tk.Label(pane,text=text,bg="#182331",fg="#edf4fc",font=self.font(10),**kw)
+        previous_opacity=self.appearance.opacity
+        committed=False
         def close():
             self.settings_window=None
+            if not committed:
+                try:self.root.attributes("-alpha",previous_opacity/100)
+                except tk.TclError:pass
             try:win.grab_release()
             except tk.TclError:pass
             win.destroy()
@@ -567,26 +574,44 @@ class Overlay:
             ttk.Entry(row,textvariable=var,width=10).pack(side="left")
             var.trace_add("write",lambda *_,v=var,w=swatch:update_swatch(v,w))
             ttk.Button(pane,text="选颜色",command=lambda v=var:select(v)).grid(row=r,column=2,sticky="ew")
-        message=label("超出范围时自动限制；应用后立即生效并记住设置。",wraplength=360,justify="left")
-        message.grid(row=6,column=0,columnspan=3,sticky="w",pady=(12,8))
+        opacity=tk.IntVar(value=self.appearance.opacity)
+        label("窗口不透明度").grid(row=6,column=0,sticky="w",pady=(12,2))
+        percent=label(f"{opacity.get()}%");percent.grid(row=6,column=2,sticky="e",pady=(12,2))
+        slider=tk.Scale(pane,from_=appearance.MIN_OPACITY,to=appearance.MAX_OPACITY,
+                        orient="horizontal",resolution=1,showvalue=False,variable=opacity,
+                        length=self.px(155),bg="#182331",fg="#edf4fc",troughcolor="#425066",
+                        activebackground="#8ad5ff",highlightthickness=0,bd=0)
+        slider.grid(row=6,column=1,sticky="ew",padx=8,pady=(12,2))
+        label("20% 较透明 · 100% 完全不透明").grid(row=7,column=0,columnspan=3,sticky="w",pady=(0,4))
+        message=label("拖动滑块实时预览，应用后保存；取消恢复原透明度。",wraplength=360,justify="left")
+        message.grid(row=8,column=0,columnspan=3,sticky="w",pady=(8,8))
+        def preview_opacity(*_):
+            try:
+                value=max(appearance.MIN_OPACITY,min(appearance.MAX_OPACITY,opacity.get()))
+                percent.configure(text=f"{value}%")
+                self.root.attributes("-alpha",value/100)
+            except tk.TclError as exc:message.configure(text="当前窗口不支持透明度预览："+str(exc),fg="#ffb0b5")
+        opacity.trace_add("write",preview_opacity)
         def reset():
             mx,my=maxcoords()
             xvar.set(str(mx//2));yvar.set(str(min(my,self.px(34))))
-            bg.set(appearance.DEFAULT_BG);accent.set(appearance.DEFAULT_ACCENT)
+            bg.set(appearance.DEFAULT_BG);accent.set(appearance.DEFAULT_ACCENT);opacity.set(appearance.DEFAULT_OPACITY)
         def apply():
+            nonlocal committed
             try:
                 # Clamp again at apply time, since monitor resolution or mode
                 # may have changed while the settings dialog was open.
                 x,y=appearance.clamp_position(int(xvar.get()),int(yvar.get()),self.width,self.height,
                               self.root.winfo_screenwidth(),self.root.winfo_screenheight())
-                settings=appearance.Appearance(x,y,bg.get().strip(),accent.get().strip()).checked()
+                settings=appearance.Appearance(x,y,bg.get().strip(),accent.get().strip(),opacity.get()).checked()
                 saved=appearance.save(settings)
                 self.apply_appearance(saved)
             except (ValueError,OSError,tk.TclError) as exc:
                 message.configure(text="无法应用："+str(exc),fg="#ffb0b5");return
+            committed=True
             close()
-            self.app.log(f"外观设置已保存 · 位置 X={x}, Y={y}")
-        buttons=tk.Frame(pane,bg="#182331");buttons.grid(row=7,column=0,columnspan=3,sticky="ew",pady=(4,0))
+            self.app.log(f"外观设置已保存 · 位置 X={x}, Y={y} · 不透明度 {settings.opacity}%")
+        buttons=tk.Frame(pane,bg="#182331");buttons.grid(row=9,column=0,columnspan=3,sticky="ew",pady=(4,0))
         ttk.Button(buttons,text="恢复默认",command=reset).pack(side="left")
         ttk.Button(buttons,text="应用",command=apply).pack(side="right")
         ttk.Button(buttons,text="取消",command=close).pack(side="right",padx=6)
