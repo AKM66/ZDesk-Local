@@ -40,27 +40,40 @@ def composer_image(w,h,focused=False,scale=1,color=lambda c:c):
     return im
 
 class GlobalHotkey:
-    """Register only Ctrl+Shift+Space; never poll or record arbitrary keystrokes."""
+    """Register exactly two requested chords; no arbitrary key polling/recording."""
+    OVERLAY_ID=0x5A44
+    VOICE_ID=0x5A45
+    MOD_NOREPEAT=0x4000
+    BINDINGS=((OVERLAY_ID,0x0002|0x0004|MOD_NOREPEAT,0x20,"registered","toggle"),
+              (VOICE_ID,0x0002|0x0001|MOD_NOREPEAT,0x20,"voice_registered","voice_toggle"))
     def __init__(self):
         self.events=queue.SimpleQueue()
         self.tid=None
         self.closed=False
-        threading.Thread(target=self.run,daemon=True).start()
+        self.thread=threading.Thread(target=self.run,daemon=True)
+        self.thread.start()
     def run(self):
         self.tid=KERNEL.GetCurrentThreadId()
         msg=wintypes.MSG()
         USER.PeekMessageW(ctypes.byref(msg),None,0,0,0)
-        ok=bool(USER.RegisterHotKey(None,0x5A44,0x0002|0x0004|0x4000,0x20))
-        self.events.put(("registered",ok))
-        if not ok:return
+        registered={}
         try:
-            if self.closed:return
+            for identifier,mods,key,status,event in self.BINDINGS:
+                ok=bool(USER.RegisterHotKey(None,identifier,mods,key))
+                self.events.put((status,ok))
+                if ok:registered[identifier]=event
+            if self.closed or not registered:return
             while USER.GetMessageW(ctypes.byref(msg),None,0,0)>0:
-                if msg.message==0x0312:self.events.put(("toggle",True))
-        finally:USER.UnregisterHotKey(None,0x5A44)
+                if msg.message==0x0312:
+                    event=registered.get(int(msg.wParam))
+                    if event:self.events.put((event,True))
+        finally:
+            for identifier in registered:USER.UnregisterHotKey(None,identifier)
     def close(self):
         self.closed=True
         if self.tid:USER.PostThreadMessageW(self.tid,0x0012,0,0)
+        thread=getattr(self,"thread",None)
+        if thread and thread is not threading.current_thread():thread.join(timeout=.5)
 
 class Overlay:
     def __init__(self,app,root):
@@ -74,6 +87,7 @@ class Overlay:
         self.busy=False
         self.task_snapshot=None
         self.shortcut=False
+        self.voice_shortcut=False
         self.tray_ready=False
         self.user_hidden=False
         self.reply=""
@@ -321,7 +335,7 @@ class Overlay:
         a.chat_send.config(bg=self.color(FIELD),activebackground=self.color(FIELD))
         a.chat_send.pack(side="right",padx=(self.px(5),0))
         a.voice_button=self.button(inner,"语音模式",a.toggle_voice,icon="mic")
-        a.voice_button._hint="开启语音对话"
+        a.voice_button._hint=self.voice_hint("off")
         a.voice_button.config(bg=self.color(FIELD),activebackground=self.color("#35495b"))
         a.voice_button.pack(side="right",padx=self.px(2))
         a.chat_screen=self.button(inner,"◉ 看屏",lambda:a.start_chat(True))
@@ -695,7 +709,7 @@ class Overlay:
     def set_voice_state(self,state):
         self.voice_state=state
         active=state!="off"
-        self.icon_state(self.app.voice_button,active,"打断播报并继续聆听" if state=="speaking" else "停止语音对话" if active else "开启语音对话")
+        self.icon_state(self.app.voice_button,active,self.voice_hint(state))
         labels={"listening":"● 正在监听 · 本地麦克风","thinking":"● 正在思考 / 执行","speaking":"● 本地语音播报","review":"◇ 请检查识别文字并发送"}
         task=getattr(self,"task_snapshot",None)
         if task and not task.terminal and (self.busy or task.phase=="paused"):
@@ -718,6 +732,28 @@ class Overlay:
         else:
             self.hide_hud()
         self._sync_task_controls()
+    def voice_hint(self,state):
+        hint="打断播报并继续聆听" if state=="speaking" else "停止语音对话" if state!="off" else "开启语音对话"
+        return hint+"（Ctrl+Alt+空格）" if getattr(self,"voice_shortcut",False) else hint
+    def voice_hotkey(self):
+        # A registered hotkey is an explicit user action, never background
+        # listening while hidden or an implicit interruption of a desktop task.
+        if getattr(self,"settings_window",None) is not None:
+            self.settings_window.lift();return
+        if self.voice_state!="off" or getattr(self.app,"voice_enabled",False):
+            self.app.toggle_voice();return
+        if self._has_active_task():
+            self.app.log("任务正在进行，完成或停止后再开启语音。");return
+        # Remember the currently verified other foreground before revealing
+        # our island so a spoken 'current window' can still refer to it.
+        current=USER.GetForegroundWindow()
+        if current:
+            pid=wintypes.DWORD()
+            USER.GetWindowThreadProcessId(current,ctypes.byref(pid))
+            if pid.value and pid.value!=KERNEL.GetCurrentProcessId() and USER.IsWindow(current):
+                self.app.last_hwnd=current
+        self.reveal()
+        self.app.toggle_voice()
     def poll_hotkey(self):
         try:
             while True:
@@ -725,6 +761,12 @@ class Overlay:
                 if kind=="registered":
                     self.shortcut=val
                     self.hint.config(text="Ctrl+Shift+Space" if val else "托盘恢复")
+                elif kind=="voice_registered":
+                    self.voice_shortcut=bool(val)
+                    self.app.voice_button._hint=self.voice_hint(self.voice_state)
+                    if not val:self.app.log("Ctrl+Alt+空格语音快捷键被占用，仍可点击麦克风。")
+                elif kind=="voice_toggle":
+                    self.voice_hotkey()
                 elif kind=="toggle":
                     if getattr(self,"settings_window",None) is not None:
                         self.settings_window.lift();continue
