@@ -26,7 +26,7 @@ try {
         }
     }
     if ($Mode -eq 'Ready') {
-        $manifest=Join-Path $rootFull 'models\manifests\registry.ollama.ai\library\qwen2.5vl\3b'
+        $manifest=Join-Path $rootFull 'models\manifests\registry.ollama.ai\library\qwen3.5\4b-q4_K_M'
         if(-not (Test-Path -LiteralPath $manifest -PathType Leaf)){throw "This installation's local baseline model manifest is missing."}
         $data=Get-Content -Raw -LiteralPath $manifest | ConvertFrom-Json
         $items=@($data.config)+@($data.layers)
@@ -40,7 +40,7 @@ try {
         $tags=& curl.exe --noproxy '*' -fsS --max-time 3 http://127.0.0.1:11435/api/tags
         if($LASTEXITCODE -ne 0 -or -not $tags){throw "Owned model service not responding."}
         $modelList=($tags | ConvertFrom-Json).models
-        if(-not (@($modelList | Where-Object {$_.name -eq 'qwen2.5vl:3b'}).Count)){throw "Owned service has no baseline model."}
+        if(-not (@($modelList | Where-Object {$_.name -eq 'qwen3.5:4b-q4_K_M'}).Count)){throw "Owned service has no baseline model."}
     }
     Write-Output "Verified local runtime ($Mode)."
     exit 0

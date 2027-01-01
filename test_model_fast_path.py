@@ -45,7 +45,7 @@ class IdleWarmupTests(unittest.TestCase):
         self.assertEqual(opener.open.call_count,1)
     def test_stale_profile_does_not_dispatch_load(self):
         opener=self._fixture()
-        with patch.object(model,"choose_model",side_effect=[self.MODEL,model.BASELINE]),patch.object(model,"cpu_required",return_value=True):
+        with patch.object(model,"choose_model",side_effect=[self.MODEL,"ministral-3:8b"]),patch.object(model,"cpu_required",return_value=True):
             self.assertFalse(model.prewarm_if_idle(opener,8*1024**3))
         self.assertEqual(opener.open.call_count,2)
     def test_busy_or_repeated_warmup_is_skipped(self):

@@ -7,12 +7,13 @@ import hashlib,re,unicodedata
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from statistics import median
+from difflib import SequenceMatcher
 from PIL import Image,ImageOps
 import screen_local as screen
 
 BASE=(1265,789)
 CJK=r"\u3400-\u9fff"
-SECTIONS={"联系人","聊天记录","群聊","公众号","小程序","文件","网页","网络搜索","更多"}
+SECTIONS={"联系人","聊天记录","群聊","公众号","小程序","文件","网页","网络搜索","网络查找微信号","更多"}
 def normalize(text):
     # WinRT splits Chinese glyphs with spaces; don't remove punctuation,
     # ASCII word spaces, a stray caret/backslash, or change case of names.
@@ -232,6 +233,20 @@ def observe_query(frame,box,expected):
     crop=_region(box,(89,18,405,90))
     return _unique_pair(_dual(frame,crop,((3,False),(2,True))),lambda r:r["text"]==normalize(expected))
 
+
+def conversation_list(frame,box,rows):
+    """A search field above multiple timestamped conversations in the native chat sidebar."""
+    if not _valid(frame,box):return False
+    left,top,right,bottom=_region(box,(65,84,426,775))
+    stamps=[]
+    for row in rows:
+        l,t,r,b=row["rect"]
+        if not (left<=l<r<=right and top<=t<b<=bottom):continue
+        label=normalize(row.get("text","")).replace(" ","")
+        if re.fullmatch(r"(?:[01]?\d|2[0-3]):[0-5]\d|昨天|前天|星期[一二三四五六日天]|\d{1,2}[月/]\d{1,2}日?",label):
+            if all(abs(t-y)>15 for y in stamps):stamps.append(t)
+    return len(stamps)>=2 and bool(observe_search_placeholder(frame,box))
+
 def _result_name(value,expected):
     value,expected=normalize(value),normalize(expected)
     if _title_matches(value,expected):return "full"
@@ -270,6 +285,39 @@ def _contact_hit(rows,expected,section,bottom):
     return hits[0] if len(hits)==1 else None
 
 
+def closest_contact(rows,expected,section,bottom):
+    if not rows:return None
+    wanted=normalize(expected).casefold()
+    ranked=[]
+    for row in rows:
+        if not section["rect"][3]<row["rect"][1]<row["rect"][3]<bottom:continue
+        name=normalize(row["text"]).casefold()
+        if not name or name in SECTIONS:continue
+        score=SequenceMatcher(None,wanted,name,autojunk=False).ratio()
+        ranked.append((score,row))
+    ranked.sort(key=lambda pair:pair[0],reverse=True)
+    if not ranked or ranked[0][0]<.70 or (len(ranked)>1 and ranked[0][0]-ranked[1][0]<.12):
+        return None
+    return ranked[0][1]
+
+
+def observe_closest_contact(frame,box,expected):
+    if not _valid(frame,box) or not normalize(expected):return None
+    # Rank only rows inside the actual contacts section, excluding search
+    # echoes, chat history and online suggestions.
+    reads=_dual(frame,_region(box,(75,84,450,530)))
+    winners=[]
+    for rows in reads:
+        section=_contact_section(rows)
+        if section is None:return None
+        row=closest_contact(rows,expected,*section)
+        if row is None:return None
+        winners.append(row)
+    a,b=winners
+    if not _same_contact_row(a["rect"],b["rect"]):return None
+    return dict(rect=a["rect"],names=tuple(dict.fromkeys([a["text"],b["text"]])))
+
+
 def observe_contact(frame,box,expected):
     if not _valid(frame,box) or not normalize(expected):return None
     # Read section labels in their own short crop, then read the actual
@@ -306,8 +354,18 @@ def observe_contact(frame,box,expected):
 def observe_header(frame,box,expected=None):
     if not _valid(frame,box):return None
     crop=_region(box,(423,4,1125,82))
-    result=_unique_pair(_dual(frame,crop,((3,False),(2,True))),
-                       lambda r:_title_matches(r["text"],expected) if expected is not None else bool(r["text"]))
+    predicate=lambda r:_title_matches(r["text"],expected) if expected is not None else bool(r["text"])
+    primary=_dual(frame,crop,((3,False),(2,True)))
+    result=_unique_pair(primary,predicate)
+    if not result and all(rows is not None for rows in primary):
+        # At different magnifications WinRT may produce vertically shifted
+        # rectangles for identical text. Demand two more independent actual
+        # reads with agreeing text and geometry; do not relax recipient identity.
+        hits=[[r for r in rows if predicate(r)] for rows in primary]
+        if all(len(h)==1 for h in hits) and hits[0][0]["text"]==hits[1][0]["text"]:
+            exact=hits[0][0]["text"]
+            result=_unique_pair(_dual(frame,crop,((2,False),(1.5,True))),
+                                 lambda r:r["text"]==exact and predicate(r))
     if result:result["full_title"]=result["text"]
     return result
 
@@ -413,6 +471,17 @@ def _draft_text(rows,expected):
     elif re.search(r"["+CJK+r"]",expected):value="".join(lines)
     else:value=" ".join(lines)
     return normalize(value),_union(ordered)
+
+
+def read_draft_line(frame,box,composer):
+    """Read a single visible line at its native scale and a second scale."""
+    if not _composer_valid(frame,box,composer):return None
+    area=tuple(composer["rect"])
+    reads=_dual(frame,area,((1,False),(1.5,False)))
+    if any(rows is None or len(rows)!=1 for rows in reads):return None
+    hit=_unique_pair(reads,lambda row:bool(row["text"]))
+    if not hit or re.search(r"[亻氵讠扌忄犭纟礻衤钅]["+CJK+r"]|[丨|\\]$",hit["text"]):return None
+    return hit
 
 def _draft_without_caret(frame,area,right):
     """Mask only a real, thin 30+px vertical caret in a copy of the frame.
@@ -557,3 +626,78 @@ def chat_rows(frame,box,header,composer,max_rows=6):
         return dict(direction=g["direction"],text=text,rect=rect,signature=signature,content_key=content)
     with ThreadPoolExecutor(max_workers=2) as pool:out=list(pool.map(verify_group,groups))
     return None if any(x is None for x in out) else out
+
+
+def conversation_area(frame,box,header,composer):
+    if not all(hasattr(frame,k) for k in ("crop","width","height")):return None
+    if not _composer_valid(frame,box,composer) or not header or not header.get("ocr_verified") or not _rect(header.get("rect")):return None
+    l,t,r,b=box;h=header["rect"];a=composer["rect"]
+    chat=(max(l,h[0]-35),min(b,h[3]+20),r-12,a[1]-12)
+    return chat if _rect(chat) and chat[2]-chat[0]>=200 and chat[3]-chat[1]>=100 else None
+
+
+def bubble_shapes(frame,box,header,composer,direction):
+    """Observe actual connected message bubble pixels, without requiring OCR
+    of unrelated history. Only bounded, filled, aligned native chat bubbles
+    are candidates. An image fingerprint is scoped to its pixels, not location.
+    This is geometry evidence only; localized text readback is still required.
+    """
+    if direction not in ("outgoing","incoming"):return None
+    chat=conversation_area(frame,box,header,composer)
+    if not chat:return None
+    l,t,r,b=chat
+    patch=frame.crop(chat).convert("RGB");w,h=patch.size
+    bg=_mode_color(frame,chat)
+    if not bg:return None
+    pixels=patch.get_flattened_data() if hasattr(patch,"get_flattened_data") else patch.getdata()
+    if direction=="outgoing":
+        mask=bytearray(1 if g>=110 and g-r0>=16 and g-b0>=12 else 0 for r0,g,b0 in pixels)
+    else:
+        mask=bytearray(1 if min(c)>=180 and max(c)-min(c)<=18 and _color_distance(c,bg)>=7 else 0 for c in pixels)
+    if sum(mask)>.72*w*h:return None
+    out=[]
+    for i in range(w*h):
+        if not mask[i]:continue
+        mask[i]=0;stack=[i];a=w;c=-1;d=h;e=-1;n=0
+        while stack:
+            ix=stack.pop();y,x=divmod(ix,w);n+=1
+            a=min(a,x);c=max(c,x);d=min(d,y);e=max(e,y)
+            for j in ((ix-1 if x else -1),(ix+1 if x<w-1 else -1),(ix-w if y else -1),(ix+w if y<h-1 else -1)):
+                if j>=0 and mask[j]:
+                    mask[j]=0;stack.append(j)
+        ww=c-a+1;hh=e-d+1
+        if a==0 or d==0 or c==w-1 or e==h-1:continue
+        if not (20<=ww<=w*.88 and 16<=hh<=210 and ww*hh>=450 and n>=.50*ww*hh):continue
+        margin=w-(c+1) if direction=="outgoing" else a
+        # Avatar tiles and chat-edge strips are not message bodies.
+        if not (18<=margin<=max(120,.32*w)):continue
+        rect=(l+a,t+d,l+c+1,t+e+1)
+        img=frame.crop(rect).convert("RGB")
+        digest=hashlib.sha256(img.tobytes()).hexdigest()
+        out.append(dict(direction=direction,rect=rect,pixel_key=digest,size=img.size))
+    return sorted(out,key=lambda x:(x["rect"][3],x["rect"][0]))[-12:]
+
+
+def new_bubble_shape(before,current):
+    """An identical old bubble moving on the screen is not new. Require a
+    new occurrence of the bottom-most message-shaped pixel fingerprint."""
+    if before is None or current is None or not current:return None
+    newest=current[-1]
+    key=(newest["pixel_key"],newest["size"])
+    old=sum((x["pixel_key"],x["size"])==key for x in before)
+    now=sum((x["pixel_key"],x["size"])==key for x in current)
+    return newest if now>old else None
+
+
+def localized_bubble_text(frame,bubble):
+    """Two independent local reads of a single actual bubble, not old history."""
+    if not bubble or not _rect(bubble.get("rect")):return None
+    rect=bubble["rect"]
+    reads=_dual(frame,rect,((2,False),(3,False)))
+    if any(not x for x in reads):return None
+    def text(rows):
+        rows=sorted(rows,key=lambda x:(x["rect"][1],x["rect"][0]))
+        return normalize("\n".join(r["text"] for r in rows))
+    a,b=map(text,reads)
+    if not a or a!=b or re.search(r"[亻氵讠扌忄犭纟礻衤钅]["+CJK+r"]",a):return None
+    return a

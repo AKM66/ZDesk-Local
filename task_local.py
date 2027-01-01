@@ -16,13 +16,18 @@ WEBSITES={
     "深度求索":"https://chat.deepseek.com/",
     "chatgpt":"https://chatgpt.com/",
     "github":"https://github.com/",
+    "抖音":"https://www.douyin.com/",
+    "douyin":"https://www.douyin.com/",
     "b站":"https://www.bilibili.com/",
     "bilibili":"https://www.bilibili.com/",
     "百度":"https://www.baidu.com/",
     "bing":"https://www.bing.com/",
 }
 APP_ALIASES={
+    "酷狗":("酷狗音乐","kugoumusic","kugou","酷狗"),
+    "酷狗音乐":("酷狗音乐","kugoumusic","kugou","酷狗"),
     "微信":("微信","wechat","weixin"),
+    "vx":("微信","wechat","weixin"),
     "wps":("wps","wpsoffice","wps文字"),
     "word":("word","microsoftword"),
     "qq":("qq","腾讯qq"),
@@ -33,9 +38,27 @@ APP_ALIASES={
     "谷歌浏览器":("googlechrome","chrome"),
     "火狐浏览器":("mozillafirefox","firefox"),
     "文件资源管理器":("文件资源管理器","fileexplorer"),
+    "任务管理器":("任务管理器","taskmanager"),
+    "画图":("画图","paint","microsoftpaint"),
+    "截图工具":("截图工具","snippingtool"),
+    "控制面板":("控制面板","controlpanel"),
+    "照片":("照片","photos","microsoftphotos"),
+    "时钟":("时钟","clock","windowsclock"),
+    "资源管理器":("文件资源管理器","fileexplorer"),
     "崩铁":("崩铁","崩坏：星穹铁道","崩坏:星穹铁道","崩坏星穹铁道","honkaistarrail","starrail"),
 }
 _BLOCK_APP=re.compile(r"^(?:cmd|powershell|pwsh|命令提示符|终端|注册表编辑器|regedit|taskschd|services)(?:\.exe)?$",re.I)
+
+COMPACT_APP_NAMES=sorted(set(APPS)|set(APP_ALIASES)|{names[0] for names in APP_ALIASES.values()}|
+                         {"浏览器","默认浏览器","设置"},key=len,reverse=True)
+
+def compact_app_action(target):
+    for name in COMPACT_APP_NAMES:
+        if not target.casefold().startswith(name.casefold()):continue
+        tail=target[len(name):].lstrip()
+        if re.match(r"^(?:播放(?!器)|放一下|放一首|搜索|搜一下|查找|切换到|输入|点击|计算)(?=\s*\S)",tail):
+            return target[:len(name)],tail
+    return None
 
 def normalize_app(value):
     return re.sub(r"[\s_\-]+","",value).casefold()
@@ -72,12 +95,32 @@ def safe_web_url(value):
 def read_only_question(value):
     return bool(re.search(r"^(?:不要|别|不许|禁止|只回答|仅回答|请解释|解释|介绍|你知道|你能告诉我|怎样|怎么|如何|为什么|什么|是否)|(?:只回答|不要打开|别打开|不要执行|不要操作|不执行|怎么操作|怎么打开|是什么意思|是什么原理|有什么作用|吗|么)$",value))
 
+def website_url(target):
+    key=re.sub(r"\s+","",str(target).casefold())
+    base=re.sub(r"(?:网页版|网站|官网|网页)$","",key)
+    return WEBSITES.get(key) or WEBSITES.get(base) or safe_web_url(str(target).strip())
+
+def browser_website(goal):
+    """Interpret explicit 'use NAME to open WEBSITE' without inventing names."""
+    text=command_text(goal)
+    m=re.fullmatch(r"(?:用|使用|在)\s*([^，,。；;\\/:<>|]{1,60}?)(?:中|里)?\s*(?:打开|访问|进入)\s*(.{1,1800})",text,re.I)
+    if not m:return None
+    app=m[1].strip();target=m[2].strip()
+    if _BLOCK_APP.fullmatch(app) or re.search(r"然后|接着|并且|发送|删除|覆盖|保存",target):return None
+    url=website_url(target)
+    if url:return {"kind":"open_url","url":url,"label":target,"browser":app}
+    if any(x in target for x in ("网站","网页版","网页","网址","官网")):
+        return {"kind":"unknown_web","label":target,"browser":app}
+    return None
+
 def direct_request(goal):
     """Resolve single, explicit system requests without involving the LLM."""
     value=command_text(goal)
     if read_only_question(value):return None
     # Avoid treating explanatory questions as requests to operate.
     if re.match(r"^(?:怎样|怎么|如何|为什么|什么|是否|你知道|你能告诉我)",value) or re.search(r"(?:怎么操作|怎么打开|是什么意思|是什么原理|有什么作用)$",value):return None
+    browser_web=browser_website(value)
+    if browser_web:return browser_web
     # Search is a user-requested browser visit, not a remote model call.
     m=re.fullmatch(r"(?:(?:用|在|打开)?(百度|bing|必应)\s*)?(?:搜索|搜一下|搜)\s*(.{1,300})",value,re.I)
     if m and not re.search(r"[；;]|然后|接着|并输入",m.group(2)):
@@ -100,17 +143,16 @@ def direct_request(goal):
         path=re.sub(r"^(?:文件夹|目录)\s*","",target).strip(' "“”')
         if re.fullmatch(r"[A-Za-z]:[\\/].+",path):return {"kind":"open_folder","path":path,"label":path}
         return None
+    if compact_app_action(target):return None
     app=target.casefold()
     if app in APPS:return {"kind":"open_builtin","app":app,"label":target}
-    if app in ("桌面","下载文件夹","下载目录","文档文件夹","文档目录"):
-        return {"kind":"open_known_folder","folder":{"桌面":"Desktop","下载文件夹":"Downloads","下载目录":"Downloads","文档文件夹":"Documents","文档目录":"Documents"}[app],"label":target}
+    folders={"桌面":"Desktop","下载文件夹":"Downloads","下载目录":"Downloads","文档文件夹":"Documents","文档目录":"Documents",
+             "图片文件夹":"Pictures","图片目录":"Pictures","音乐文件夹":"Music","音乐目录":"Music","视频文件夹":"Videos","视频目录":"Videos"}
+    if app in folders:return {"kind":"open_known_folder","folder":folders[app],"label":target}
     key=re.sub(r"\s+","",app)
-    webkey=re.sub(r"(?:网页版|网站|官网|网页)$","",key)
-    if key in WEBSITES: url=WEBSITES[key]
-    elif webkey in WEBSITES:url=WEBSITES[webkey]
-    else:url=safe_web_url(target)
+    url=website_url(target)
     if url:return {"kind":"open_url","url":url,"label":target}
-    if key in ("浏览器","默认浏览器"):return {"kind":"open_browser","label":target}
+    if key in ("浏览器","默认浏览器","browser","defaultbrowser"):return {"kind":"open_browser","label":target}
     if _BLOCK_APP.fullmatch(target) or re.search(r"[\\/:<>|&^{}]|\.(?:exe|bat|cmd|ps1|msi|vbs|js|dll|lnk|reg|scr)$",target,re.I):return None
     if any(x in target for x in ("网站","网页版","网页","网址","官网")):
         return {"kind":"unknown_web","label":target}
@@ -120,7 +162,9 @@ def direct_request(goal):
 
 def safe_window_request(goal):
     value=command_text(goal)
-    return {"最小化当前窗口":"minimize","最大化当前窗口":"maximize","还原当前窗口":"restore"}.get(value)
+    return {"最小化当前窗口":"minimize","最大化当前窗口":"maximize","还原当前窗口":"restore",
+            "把当前窗口最小化":"minimize","把当前窗口最大化":"maximize","恢复当前窗口":"restore",
+            "将当前窗口最小化":"minimize","将当前窗口最大化":"maximize","把当前窗口还原":"restore"}.get(value)
 
 def route_intent(goal):
     value=command_text(goal)
@@ -138,6 +182,11 @@ def choose_installed(name, apps):
     wanted.add(normalize_app(name))
     wanted={normalize_app(x) for x in wanted}
     matches=[x for x in apps if isinstance(x,dict) and normalize_app(str(x.get("Name",""))) in wanted and x.get("AppID")]
+    if not matches and len(normalize_app(name))>=2:
+        # Accept common product-name suffixes only on an observed installed
+        # entry. The same unique-ID rule below applies to these matches.
+        variants={normalize_app(name)+suffix for suffix in ("音乐","浏览器","播放器","客户端","桌面版")}
+        matches=[x for x in apps if isinstance(x,dict) and x.get("AppID") and normalize_app(str(x.get("Name",""))) in variants]
     ids={str(x["AppID"]) for x in matches}
     return matches[0] if len(ids)==1 else None
 

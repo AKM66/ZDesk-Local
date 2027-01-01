@@ -169,27 +169,80 @@ def collect_turn(vad,blocks):
     return "speech",np.concatenate(pieces),len(segments)
 
 
-def capture_once(root,runtime=None):
+def select_capture_device(sd):
+    import re
+    virtual=re.compile(r"todesk|steam streaming|virtual audio|virtual microphone|vb-audio|voicemeeter|remote audio|虚拟|立体声混音|stereo mix",re.I)
+    default=int(sd.default.device[0])
+    if default<0:raise RuntimeError("未找到默认录音设备")
+    current=sd.query_devices(default)
+    if not virtual.search(str(current.get("name",""))):return default
+    entries=[(i,d) for i,d in enumerate(sd.query_devices()) if d.get("hostapi")==current.get("hostapi")
+             and d.get("max_input_channels",0)>0 and not virtual.search(str(d.get("name","")))
+             and re.search(r"麦克风|microphone|mic in|headset|阵列|array",str(d.get("name","")),re.I)]
+    if len(entries)==1:return entries[0][0]
+    arrays=[(i,d) for i,d in entries if re.search(r"阵列|array",str(d.get("name","")),re.I)]
+    if len(arrays)==1:return arrays[0][0]
+    raise RuntimeError("默认输入为虚拟麦克风，不能唯一定位物理麦克风。")
+
+class CapturePreview:
+    def __init__(self,recognizer,emit):
+        self.recognizer=recognizer;self.emit=emit;self.cv=threading.Condition();self.pending=None;self.closed=False
+        self.thread=threading.Thread(target=self.run,daemon=True);self.thread.start()
+    def offer(self,audio):
+        with self.cv:
+            if self.closed:return
+            self.pending=audio;self.cv.notify()
+    def run(self):
+        last=""
+        while True:
+            with self.cv:
+                while self.pending is None and not self.closed:self.cv.wait()
+                if self.closed:return
+                audio=self.pending;self.pending=None
+            try:text=transcribe(self.recognizer,audio)
+            except Exception:continue
+            with self.cv:
+                if self.closed:return
+                if text and text!=last:self.emit(text);last=text
+    def close(self):
+        with self.cv:self.closed=True;self.pending=None;self.cv.notify_all()
+        self.thread.join(8)
+        if self.thread.is_alive():raise RuntimeError("实时识别尚未结束")
+
+def capture_once(root,runtime=None,emit=None):
     import sounddevice as sd
     runtime=runtime or Runtime(root)
     vad=runtime.vad()  # Be ready before the microphone starts.
     recognizer=runtime.asr()
     try:
+        device=select_capture_device(sd)
         try:
-            sd.check_input_settings(channels=1,dtype="float32",samplerate=RATE)
+            sd.check_input_settings(device=device,channels=1,dtype="float32",samplerate=RATE)
             device_rate=RATE
         except sd.PortAudioError:
-            device_rate=int(sd.query_devices(kind="input")["default_samplerate"])
-            sd.check_input_settings(channels=1,dtype="float32",samplerate=device_rate)
+            device_rate=int(sd.query_devices(device)["default_samplerate"])
+            sd.check_input_settings(device=device,channels=1,dtype="float32",samplerate=device_rate)
         count=max(1,round(WINDOW*device_rate/RATE))
-        with sd.InputStream(samplerate=device_rate,channels=1,dtype="float32",blocksize=count) as stream:
-            def blocks():
-                start=time.monotonic()
-                while time.monotonic()-start<18:
-                    block,overflow=stream.read(count)
-                    if overflow:raise RuntimeError("microphone audio overflow")
-                    yield resample(block,device_rate,output_count=WINDOW)
-            status,audio,segments=collect_turn(vad,blocks())
+        preview=CapturePreview(recognizer,emit) if emit else None
+        try:
+            with sd.InputStream(device=device,samplerate=device_rate,channels=1,dtype="float32",blocksize=count) as stream:
+                def blocks():
+                    import numpy as np
+                    start=time.monotonic();history=[];next_preview=RATE;total=0;heard=False
+                    while time.monotonic()-start<18:
+                        block,overflow=stream.read(count)
+                        if overflow:raise RuntimeError("microphone audio overflow")
+                        data=resample(block,device_rate,output_count=WINDOW)
+                        if preview:
+                            history.append(data.copy());total+=len(data)
+                            heard=heard or vad.is_speech_detected()
+                            if not heard and len(history)>12:total-=len(history.pop(0))
+                            if heard and total>=next_preview and vad.is_speech_detected():
+                                preview.offer(np.concatenate(history));next_preview=total+RATE
+                        yield data
+                status,audio,segments=collect_turn(vad,blocks())
+        finally:
+            if preview:preview.close()
         # No microphone stays open during decoding or output, even on error.
         text=transcribe(recognizer,audio) if audio is not None else ""
         return {"text":text,"listen_outcome":("unclear" if status=="speech" and not text else status),
@@ -197,6 +250,15 @@ def capture_once(root,runtime=None):
     finally:
         runtime.reset_audio()
 
+
+def preview_pcm(runtime,encoded):
+    """Speculative text from an explicitly held, bounded cumulative buffer."""
+    import numpy as np
+    if not isinstance(encoded,str) or len(encoded)>690000:raise ValueError("invalid PCM preview")
+    raw=base64.b64decode(encoded,validate=True)
+    if len(raw)>RATE*2*16 or len(raw)%2:raise ValueError("invalid PCM preview")
+    audio=np.frombuffer(raw,dtype="<i2").astype(np.float32)/32768
+    return {"text":transcribe(runtime.asr(),audio)}
 
 def transcribe_pcm(runtime,encoded):
     """Decode only explicitly held PCM; VAD never opens a live device."""
@@ -337,11 +399,18 @@ def dispatch(runtime,request):
             if type(request_id) is not int or request_id<1:raise ValueError("invalid request id")
             out["id"]=request_id
         kind=request.get("kind")
-        if kind!="transcribe_pcm" and len(json.dumps(request,ensure_ascii=False).encode("utf-8"))>16384:raise ValueError("request too large")
+        if kind not in ("transcribe_pcm","preview_pcm") and len(json.dumps(request,ensure_ascii=False).encode("utf-8"))>16384:raise ValueError("request too large")
         if kind=="recognize":
             out.update(capture_once(runtime.root,runtime),confidence=None,grammar="neural")
+        elif kind=="recognize_live":
+            if "id" not in request:raise ValueError("live recognition requires a request id")
+            def emit(text):
+                send({"event":"partial","ok":True,"id":request_id,"worker_pid":os.getpid(),"text":text})
+            out.update(capture_once(runtime.root,runtime,emit),confidence=None,grammar="neural")
         elif kind=="transcribe_pcm":
             out.update(transcribe_pcm(runtime,request.get("text")),confidence=None,grammar="neural")
+        elif kind=="preview_pcm":
+            out.update(preview_pcm(runtime,request.get("text")),confidence=None,grammar="neural")
         elif kind=="speak":
             speak(runtime.root,request.get("text",""),runtime)
         elif kind=="probe":

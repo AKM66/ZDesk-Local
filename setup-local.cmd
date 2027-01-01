@@ -23,7 +23,7 @@ set "OLLAMA_KEEP_ALIVE=20m"
 set "OLLAMA_MAX_LOADED_MODELS=1"
 set "OLLAMA_NUM_PARALLEL=1"
 echo ZDesk one-time local setup - Windows x64
-echo Runtime: Ollama v0.40.26; model: qwen2.5vl:3b.
+echo Runtime: Ollama v0.40.26; model: qwen3.5:4b-q4_K_M.
 echo Fresh setup downloads about 5 GB from official sources and needs extra disk space.
 echo After setup, inference and screen recognition use only this computer.
 curl.exe --noproxy "*" -fsS --max-time 3 http://127.0.0.1:11435/api/tags >nul 2>nul
@@ -76,7 +76,7 @@ set "HOME=%CD%\.zdesk-state\ollama-home"
 set "USERPROFILE=%HOME%"
 set "LOCALAPPDATA=%HOME%\AppData\Local"
 set "APPDATA=%HOME%\AppData\Roaming"
-"ollama\ollama.exe" pull qwen2.5vl:3b
+"ollama\ollama.exe" pull qwen3.5:4b-q4_K_M
 set "PULL_RESULT=%ERRORLEVEL%"
 endlocal & if not "%PULL_RESULT%"=="0" goto fail
 powershell.exe -NoLogo -NoProfile -NonInteractive -File "%CD%\runtime-owner.ps1" -Mode Ready || goto fail

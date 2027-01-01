@@ -531,7 +531,7 @@ class Overlay:
         self.root.deiconify();self.root.lift();self.user_hidden=False
         self.root.update_idletasks()
         win=tk.Toplevel(self.root);self.settings_window=win
-        win.title("ZDesk · 外观与位置设置");win.transient(self.root)
+        win.title("ZDesk · 语音与浮窗设置");win.transient(self.root)
         win.resizable(False,False);win.attributes("-topmost",True)
         # Use a neutral, readable settings surface independent of the preview.
         pane=tk.Frame(win,bg="#182331",padx=20,pady=17);pane.pack(fill="both",expand=True)
@@ -613,7 +613,11 @@ class Overlay:
             committed=True
             close()
             self.app.log(f"外观设置已保存 · 位置 X={x}, Y={y} · 不透明度 {settings.opacity}%")
-        buttons=tk.Frame(pane,bg="#182331");buttons.grid(row=9,column=0,columnspan=3,sticky="ew",pady=(4,0))
+        def wake():
+            close()
+            self.app.start_wake_voice()
+        ttk.Button(pane,text="开启本次语音唤醒 · Hi，高高",command=wake).grid(row=9,column=0,columnspan=3,sticky="ew",pady=4)
+        buttons=tk.Frame(pane,bg="#182331");buttons.grid(row=10,column=0,columnspan=3,sticky="ew",pady=(4,0))
         ttk.Button(buttons,text="恢复默认",command=reset).pack(side="left")
         ttk.Button(buttons,text="应用",command=apply).pack(side="right")
         ttk.Button(buttons,text="取消",command=close).pack(side="right",padx=6)
@@ -698,7 +702,7 @@ class Overlay:
         self.voice_state=state
         active=state!="off"
         self.icon_state(self.app.voice_button,active,self.voice_hint(state))
-        labels={"ptt_starting":"● 正在打开麦克风，继续按住","ptt_recording":"● 正在录音 · 松开结束","ptt_decoding":"● 已松开 · 本地识别中","listening":"● 正在监听 · 本地麦克风","thinking":"● 正在思考 / 执行","speaking":"● 本地语音播报","review":"◇ 请检查识别文字并发送"}
+        labels={"wake_wait":"● 等待唤醒 · Hi，高高","ptt_starting":"● 正在打开麦克风，继续按住","ptt_recording":"● 正在录音 · 实时转写 · 松开结束","ptt_decoding":"● 已松开 · 本地识别中","listening":"● 正在监听 · 实时转写","thinking":"● 正在思考 / 执行","speaking":"● 本地语音播报","review":"◇ 请检查识别文字并发送"}
         task=getattr(self,"task_snapshot",None)
         if task and not task.terminal and (self.busy or task.phase=="paused"):
             self.state_text.set(task.compact())
@@ -808,7 +812,7 @@ class Overlay:
         if not self.tray_ready and not self.shortcut:
             self.app.log("系统托盘尚不可用，保留浮窗以便恢复。")
             return
-        if self._has_active_task():self.app.finish("已停止。")
+        if self._has_active_task() and not (getattr(self.app,"wake_mode",False) and self.app.voice_state=="wake_wait"):self.app.finish("已停止。")
         self.hide_tip()
         self.user_hidden=True
         disarm=getattr(self.app,"disarm_voice_selfcheck",None)

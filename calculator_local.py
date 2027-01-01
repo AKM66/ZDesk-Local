@@ -58,8 +58,7 @@ def window_matches(hwnd):
     return title.value.strip().casefold() in {"计算器","calculator"}
 
 def visible_window():
-    # Identify exactly one visible trusted Calculator frame; do not select a
-    # random window because a launch left the intended app in the background.
+    # EnumWindows returns topmost windows first; reuse the first verified instance.
     matches=[]
     callback_type=ctypes.WINFUNCTYPE(wintypes.BOOL,wintypes.HWND,wintypes.LPARAM)
     @callback_type
@@ -69,7 +68,7 @@ def visible_window():
             if title.value.strip().casefold() in {"计算器","calculator"} and window_matches(hwnd):matches.append(hwnd)
         return True
     app_actions.U.EnumWindows(collect,0)
-    return matches[0] if len(matches)==1 else None
+    return next(iter(matches),None)
 
 def run(plan,observe,invoke,guard,progress=lambda _:None):
     if not isinstance(plan,Plan):raise ValueError("无有效计算器计划")

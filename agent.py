@@ -9,7 +9,7 @@ import human_input_local,agent_pointer_local,desktop_control_local,wechat_workfl
 
 ctypes.windll.user32.SetProcessDPIAware()
 USER = ctypes.windll.user32
-MODEL = "qwen2.5vl:3b"
+from model_local import BASELINE as MODEL
 URL = "http://127.0.0.1:11435/api/chat"
 
 def capture():
@@ -109,6 +109,7 @@ def perform(a, size, guard=lambda:True, point_guard=lambda x,y:True):
 from PIL import Image, ImageTk, ImageDraw
 import screen_local as screen
 import task_local as tasks
+import system_basics_local as basics
 from zdesk_ui import Overlay
 import voice_local
 import model_local
@@ -118,6 +119,11 @@ import workflow_local
 import app_actions
 import adaptive_agent
 import visual_agent
+import desktop_navigation
+import conversation_intent
+import decision_engine
+import computer_use_local
+import local_playback
 import status_agent
 import app_catalog
 import mission_local
@@ -328,7 +334,7 @@ def _ask_chat(chosen,history,on_delta,cancelled=lambda:False,image=None,targets=
 def ask_visual_choice(goal,evidence,trace,failed,cancelled=lambda:False,image=None,proof=None):
     """A short, schema-bound local model call; independent completion check."""
     if cancelled():return {}
-    model=model_local.choose_model(image)
+    model=model_local.decision_model(image)
     verifier=proof is not None
     # Keep the exact user goal and proof; trim only lower-ranked screen rows.
     # A 4K local model cannot safely accept an arbitrarily dense UIA listing.
@@ -374,6 +380,28 @@ def ask_visual_choice(goal,evidence,trace,failed,cancelled=lambda:False,image=No
         data=json.loads(body["message"]["content"])
         if not isinstance(data,dict):raise ValueError("本地视觉任务模型未返回结构化结果")
         return data if not cancelled() else {}
+
+def ask_computer_choice(prompt,schema,cancelled=lambda:False,image=None):
+    """Single local schema-bound decision, no remote AI or model tools."""
+    if cancelled():return {}
+    model=model_local.decision_model(image)
+    if model_local.estimated_tokens(prompt)>model_local.CONTEXT_SIZE-380-(820 if image is not None else 0):
+        raise ValueError("任务及当前证据超出本地模型上下文，请缩小范围")
+    msg={"role":"user","content":prompt}
+    if image is not None:msg["images"]=[image]
+    properties=schema.get("properties",{})
+    predict=150 if "action" in properties else 80 if "verified" in properties or "id" in properties else 220
+    payload={**model_local.options_for(model,{"temperature":0,"num_ctx":model_local.CONTEXT_SIZE,"num_predict":predict}),
+             "stream":False,"format":schema,"keep_alive":model_local.KEEP_ALIVE,"messages":[msg]}
+    if model_local.cpu_required(model):payload["options"]["num_gpu"]=0
+    with MODEL_LOCK.request(cancelled) as ready:
+        if not ready:return {}
+        req=urllib.request.Request(URL,data=json.dumps(payload,ensure_ascii=False).encode("utf-8"),headers={"Content-Type":"application/json"})
+        started=time.perf_counter()
+        with urlopen(req,timeout=100 if image is not None else 75) as response:body=json.load(response)
+        latency_local.record("computer_use",model,body,started)
+        result=json.loads(body["message"]["content"])
+        return result if isinstance(result,dict) and not cancelled() else {}
 
 def ask_compound_segments(prompt,cancelled=lambda:False,*,source=None):
     if cancelled():return ""
@@ -556,7 +584,7 @@ def installed_apps():
 
 def known_folder_path(name):
     import uuid
-    ids={"Desktop":"B4BFCC3A-DB2C-424C-B029-7FE99A87C641","Downloads":"374DE290-123F-4565-9164-39C4925E467B","Documents":"FDD39AD0-238F-46AF-ADB4-6C85480369C7"}
+    ids={"Desktop":"B4BFCC3A-DB2C-424C-B029-7FE99A87C641","Downloads":"374DE290-123F-4565-9164-39C4925E467B","Documents":"FDD39AD0-238F-46AF-ADB4-6C85480369C7","Music":"4BD8D571-6D19-48D3-BE97-422220080E43","Pictures":"33E28130-4E1E-4676-835A-98395C3BC3BB","Videos":"18989B1D-99B5-455B-841C-AB7C74E4DDFC"}
     if name not in ids:raise ValueError("未知的 Windows 用户目录")
     guid=ctypes.create_string_buffer(uuid.UUID(ids[name]).bytes_le)
     output=ctypes.c_void_p()
@@ -639,6 +667,7 @@ def compact_history(a):
     return {key:a[key] for key in ("action","x","y","to_x","to_y","target","destination","text","keys","amount","duration_ms","state_op","desired_state") if key in a}
 
 def unified_route(goal):
+    if basics.status_request(tasks.command_text(goal)) or basics.setting_request(tasks.command_text(goal)):return "action"
     if wechat_message.parse(goal) is not None:return "action"
     if cross_app_local.is_resume_request(goal):return "action"
     if status_agent.requested(goal):return "action"
@@ -677,6 +706,7 @@ class App:
         self.persist_chat=False
         self.task_context=context_local.TaskContext() if context_local is not None else None
         self.last_task_summary=None
+        self.last_verified_app=None
         self.recipe_store=recipe_local.RecipeStore()
         self.cross_checkpoint=None
         import durable_resume_local
@@ -697,10 +727,12 @@ class App:
         self.expected_window=None
         self.require_blank_edit=False
         self.last_hwnd=None
-        self.voice_backend=voice_local.VoiceBackend()
+        self.voice_backend=voice_local.VoiceBackend(prefer_physical=True,zero_volume_ptt=True)
         self.voice_enabled=False
+        self.wake_mode=False;self.wake_until=0.0
         self.voice_state='off'
         self.voice_token=0
+        self._voice_preview=None;self._voice_preview_blocked=None
         self.voice_ptt=False
         self.ptt_release=None
         self.voice_selfcheck_until=0.0
@@ -722,6 +754,28 @@ class App:
         self.own_hwnd=USER.GetAncestor(self.root.winfo_id(),2)
         self.root.after(200,self.track_window)
         self.root.after(100,self.voice_guard)
+    def voice_preview(self,token,text):
+        """The input box owns a speculative draft only while it is unchanged."""
+        if token!=self.voice_token or not self.voice_enabled or self.voice_state not in ("listening","ptt_recording"):return
+        if getattr(self,"_voice_preview_blocked",None)==token:return
+        text=str(text or "").strip()[:1000]
+        if not text:return
+        prior=getattr(self,"_voice_preview",None)
+        current=self.goal.get("1.0","end").rstrip("\n")
+        if current and (not isinstance(prior,tuple) or prior!=(token,current)):
+            self._voice_preview=None;self._voice_preview_blocked=token;return
+        if isinstance(prior,tuple) and prior[0]==token and current!=prior[1]:
+            self._voice_preview=None;self._voice_preview_blocked=token;return
+        self.goal.delete("1.0","end");self.goal.insert("1.0",text)
+        self._voice_preview=(token,text)
+        try:self.goal.see("end")
+        except (AttributeError,tk.TclError):pass
+    def clear_voice_preview(self,token=None):
+        prior=getattr(self,"_voice_preview",None)
+        if not isinstance(prior,tuple) or len(prior)!=2 or (token is not None and prior[0]!=token):return
+        self._voice_preview=None
+        if self.goal.get("1.0","end").rstrip("\n")==prior[1]:
+            self.goal.delete("1.0","end")
     def voice_set_state(self,state):
         self.voice_state=state
         self.ui.set_voice_state(state)
@@ -773,7 +827,9 @@ class App:
         def worker():
             try:
                 operation=self.voice_backend.ptt_selfcheck if selfcheck else self.voice_backend.push_to_talk
-                result=operation(released,lambda:token!=self.voice_token or not self.voice_enabled,ready)
+                callback=lambda text:self.root.after(0,self.voice_preview,token,text)
+                result=operation(released,lambda:token!=self.voice_token or not self.voice_enabled,ready,
+                    **({} if selfcheck else {"partial":callback}))
                 self.root.after(0,self.voice_result,token,result,None)
             except voice_local.VoiceCancelled:pass
             except Exception as exc:
@@ -815,7 +871,16 @@ class App:
             return
         self.voice_enabled=True;self.voice_ptt=False;self.voice_token+=1
         self.voice_listen(self.voice_token)
+    def start_wake_voice(self):
+        if self.voice_enabled or self.ui.busy or self.goal.get("1.0","end").strip():
+            self.log("请先结束当前语音、任务或输入，再开启唤醒监听。");return
+        self.wake_mode=True;self.wake_until=0.0
+        self.voice_enabled=True;self.voice_ptt=False;self.voice_token+=1
+        self.voice_listen(self.voice_token)
+
     def stop_voice(self,quiet=False,preserve_idle=False):
+        App.clear_voice_preview(self)
+        self.wake_mode=False;self.wake_until=0.0
         self.voice_enabled=False;self.voice_token+=1
         released=getattr(self,"ptt_release",None)
         if released is not None:released.set()
@@ -835,16 +900,20 @@ class App:
         self.root.after(100,self.voice_guard)
     def voice_listen(self,token):
         if token!=self.voice_token or not self.voice_enabled or self.ui.busy or getattr(self,"voice_ptt",False):return
-        if self.root.state()=="withdrawn":self.stop_voice(quiet=True);return
+        if self.root.state()=="withdrawn" and not getattr(self,"wake_mode",False):self.stop_voice(quiet=True);return
         if self.goal.get("1.0","end").strip():
             self.voice_set_state("review");return
-        self.voice_set_state("listening")
-        self.ui.status_update("正在监听 · 中文离线听写")
-        self.ui.set_voice_state("listening")
+        standby=getattr(self,"wake_mode",False) and self.wake_until<=time.monotonic()
+        self.ui.status_update("等待唤醒 · Hi，高高" if standby else "正在监听 · 中文离线听写")
+        self.voice_set_state("wake_wait" if standby else "listening")
         threading.Thread(target=self.voice_worker,args=(token,),daemon=True).start()
     def voice_worker(self,token):
         try:
-            result=self.voice_backend.recognize(lambda:token!=self.voice_token or not self.voice_enabled)
+            cancelled=lambda:token!=self.voice_token or not self.voice_enabled
+            if getattr(self,"wake_mode",False) and self.wake_until<=time.monotonic():
+                result=self.voice_backend.call("wake",cancelled=cancelled,timeout=25)
+                if result.get("backend")!="neural" and (result.get("confidence") or 0)<.55:result=dict(result,text="")
+            else:result=self.voice_backend.recognize(cancelled,partial=lambda text:self.root.after(0,self.voice_preview,token,text))
             self.root.after(0,self.voice_result,token,result,None)
         except voice_local.VoiceCancelled:pass
         except Exception as exc:
@@ -852,6 +921,7 @@ class App:
             except Exception:pass
     def voice_result(self,token,result,error):
         if token!=self.voice_token or not self.voice_enabled:return
+        App.clear_voice_preview(self,token)
         if getattr(self,"voice_selfcheck_active",False) or isinstance(result,dict) and result.get("selfcheck") is True:
             # Selfcheck is one isolated recording. No speech-driven task,
             # persistent chat, command routing or spoken answer is permitted.
@@ -872,6 +942,19 @@ class App:
         if self.goal.get("1.0","end").strip():
             # Never replace an unsent typed draft with speech.
             self.voice_set_state("review");return
+        if getattr(self,"wake_mode",False):
+            tail=voice_local.wake_tail((result or {}).get("text"))
+            if (result or {}).get("listen_outcome") in ("too_long","silence","unclear","error") or not (result or {}).get("text"):
+                self.root.after(200,self.voice_listen,token);return
+            if tail is None and time.monotonic()>=self.wake_until:
+                self.root.after(100,self.voice_listen,token);return
+            if tail=="":
+                self.wake_until=time.monotonic()+20
+                self.ui.reply_text.set("我在，请说。")
+                self.voice_after("我在，请说。");return
+            self.wake_until=0.0
+            if tail is not None:result=dict(result,text=tail)
+            if self.root.state()=="withdrawn":self.ui.reveal()
         disposition,text=voice_local.decision(result,unified_route)
         if disposition=="empty":
             reason=(result or {}).get("listen_outcome")
@@ -886,15 +969,16 @@ class App:
         self.goal.insert("1.0",text)
         if (disposition=="review" or (unified_route(text)=="action" and tasks.needs_review(text))):
             self.voice_set_state("review")
-            self.ui.reply_text.set("听到了："+text+"。请核对后发送。")
+            self.ui.reply_text.set("已识别："+text+"。此操作需核对，点击发送继续。")
             return
         self.voice_set_state("thinking")
+        self.log("语音识别完成，正在提交任务…")
         self.start_chat()
     def voice_prepare(self):
         if not self.voice_enabled:return
         if self.voice_state in ("ptt_starting","ptt_recording","ptt_decoding"):
             self.stop_voice(quiet=True);return
-        if self.voice_state in ("listening","speaking"):
+        if self.voice_state in ("wake_wait","listening","speaking"):
             self.voice_token+=1;self.voice_backend.cancel()
         self.voice_set_state("thinking")
     def voice_after(self,text,resume=True):
@@ -916,6 +1000,8 @@ class App:
         threading.Thread(target=speak,daemon=True).start()
     def voice_spoken(self,token,resume,error):
         if token!=self.voice_token or not self.voice_enabled:return
+        if getattr(self,"wake_mode",False) and self.wake_until:
+            self.wake_until=time.monotonic()+20
         if error:
             self.stop_voice(quiet=True);self.log("播报未完成："+error);return
         if resume and getattr(self,"voice_ptt",False):self.stop_voice(quiet=True,preserve_idle=True)
@@ -967,7 +1053,7 @@ class App:
         try:
             memory_local.clear();memory_local.clear_preferences();visual_agent.clear()
             if getattr(self,"task_context",None) is not None:self.task_context.clear()
-            self.last_task_summary=None;self.cross_checkpoint=None
+            self.last_task_summary=None;self.last_verified_app=None;self.cross_checkpoint=None
             durable=getattr(self,"durable_resume",None)
             if durable and not durable.clear():raise RuntimeError("旧任务检查点未能清除")
             store=getattr(self,"recipe_store",None)
@@ -1028,7 +1114,9 @@ class App:
         try:
             if kind in ("read","created"):ctx.record_file(path,kind)
             elif kind=="directory":ctx.record_directory(path)
-            elif kind=="app_launched":ctx.record_app(path,launched=True)
+            elif kind=="app_launched":
+                ctx.record_app(path,launched=True)
+                self.last_verified_app=path
             elif kind=="app_requested":ctx.record_app(path,launched=False)
         except (OSError,ValueError,TypeError,RuntimeError):pass
     def resolve_goal(self,goal):
@@ -1036,6 +1124,11 @@ class App:
         if ctx is None:return goal
         try:
             resolved=ctx.resolve(goal)
+            follow=re.fullmatch(r"(?:然后|接着|继续)[，,：:\s]*((?:播放|搜索|查找|切换到).+)",resolved.strip())
+            if follow:
+                app=getattr(self,"last_verified_app",None)
+                if not app:raise context_local.ContextError("请告诉我在哪个应用继续这项操作。")
+                resolved="打开"+app+"，"+follow[1]
         except context_local.ContextError as exc:
             self.chat_append("你："+goal+"\n","user")
             self.chat_append("桌助："+str(exc)+"\n\n","assistant")
@@ -1048,6 +1141,11 @@ class App:
         return resolved
     def start_chat(self,view_screen=False):
         goal=self.goal.get("1.0","end").strip()
+        preview=getattr(self,"_voice_preview",None)
+        if (isinstance(preview,tuple) and preview==(self.voice_token,goal)
+                and self.voice_enabled and self.voice_state in ("listening","ptt_recording","ptt_decoding","ptt_starting")):
+            self.log("实时转写是临时文字；请先结束说话，等待最终识别。")
+            return
         if view_screen and not goal:
             goal="请描述当前屏幕。"
             self.goal.insert("1.0",goal)
@@ -1070,6 +1168,24 @@ class App:
         if view_screen and status_agent.requested(goal):
             self.start(True);return
         if not view_screen:
+            # Exact native setting/status intent takes priority over chat/context.
+            if basics.setting_request(tasks.command_text(goal)) or basics.status_request(tasks.command_text(goal)):
+                self.start(True);return
+            media=general_local.compile_goal(goal)
+            if media and media.kind in ("media_control","catalogue_navigation"):
+                self.start(True);return
+            follow=general_local.catalogue_followup(goal,getattr(self,"_catalogue_cursor",None),getattr(self,"last_task_summary",""),time.monotonic())
+            if follow:
+                self.goal.delete("1.0","end");self.goal.insert("1.0",follow)
+                self.start(True);return
+            stages=conversation_intent.app_sequence(goal)
+            self.app_sequence_remaining=()
+            if stages:
+                self.app_sequence_remaining=stages[1:]
+                self.chat_append("你："+goal+"\n","user")
+                self.chat_append("我会依次执行并核验："+" → ".join(stages)+"。\n","assistant")
+                self.goal.delete("1.0","end");self.goal.insert("1.0",stages[0])
+                self.start(True);return
             # Communication is a typed task, not a generic tool-chain guess.
             request=wechat_message.parse(goal)
             pending=getattr(self,"pending_wechat",None)
@@ -1093,6 +1209,24 @@ class App:
             goal=self.resolve_goal(goal)
             if goal is None:return
             intent=unified_route(goal)
+            fallback=general_local.compile_goal(goal)
+            named,tail=general_local.split_app(goal)
+            if (named and tail and fallback and fallback.kind=="unhandled" and not visual_agent.request(goal)
+                    and not tasks.parse_steps(tasks.command_text(goal)) and not status_agent.requested(goal)
+                    and not compound_local.compile_request(goal) and not cross_app_local.contains_request(goal)
+                    and not mission_local.contains_request(goal) and not workflow_local.compile_request(goal)
+                    and not app_actions.browser_request(goal) and not app_actions.code_request(goal)):
+                intent="chat"
+            if (intent=="action" and fallback and fallback.kind=="unhandled" and tasks.route_intent(goal)=="chat"
+                    and not visual_agent.request(goal) and not mission_local.contains_request(goal)
+                    and not agent_core.tool_request(goal) and not workflow_local.compile_request(goal)
+                    and not cross_app_local.contains_request(goal) and not compound_local.compile_request(goal)
+                    and not adaptive_agent.compile_scope(goal)):
+                intent="chat"
+            if intent=="action" and re.search(r"调出来|带我去|在哪儿|替我瞅|我想用|帮我瞅|拉起来",goal):
+                intent="chat"
+            if (computer_use_local.scope(goal) and not computer_use_local.risk(goal)) or basics.status_request(tasks.command_text(goal)) or basics.setting_request(tasks.command_text(goal)):
+                intent="action"
             if intent=="action":
                 self.start(True);return
             if intent=="screen":view_screen=True
@@ -1139,6 +1273,24 @@ class App:
             self.frame,self.box=frame,box;self.render()
             threading.Thread(target=self.chat_worker,args=(generation,history,hwnd,frame,box,buf.value),daemon=True).start()
         except Exception as exc:self.chat_finish(generation,history,"",str(exc))
+    def apply_conversation_intent(self,generation,goal,decision):
+        if generation!=self.generation:return
+        kind,command=decision
+        if kind=="clarify":
+            self.chat_delta(generation,command)
+            self.intent_followup=(goal,command,time.monotonic()+180)
+            self.chat_finish(generation,tuple(self.chat_history)+({"role":"user","content":goal},),command,None)
+            return
+        if self.goal.get("1.0","end").strip():
+            self.chat_delta(generation,"输入框里有新内容，本次操作已取消。")
+            self.chat_finish(generation,tuple(self.chat_history)+({"role":"user","content":goal},),"本次操作已取消。",None)
+            return
+        self.chat_busy=False
+        self.chat_append("我理解你要我"+command+"。\n","assistant")
+        self.goal.insert("1.0",command)
+        if kind=="screen":self.start_chat(view_screen=True)
+        else:self.start(True)
+
     def chat_worker(self,generation,history,hwnd=None,frame=None,box=None,title=""):
         latency_local.reset()
         try:
@@ -1146,6 +1298,29 @@ class App:
             goal=history[-1]["content"]
             emit=lambda delta:self.root.after(0,self.chat_delta,generation,delta)
             cancelled=lambda:generation!=self.generation
+            if frame is None and not re.match(r"^(?:你好[！!。]?$|怎么|如何|为什么|不要|别|只回答|记住)",goal):
+                try:
+                    context=getattr(self,"intent_followup",None)
+                    self.intent_followup=None
+                    source=goal
+                    prompt=goal
+                    if context and context[2]>time.monotonic():
+                        source=context[0]+"\n"+goal
+                        prompt=json.dumps({"上一条任务":context[0],"澄清问题":context[1],"最新回答":goal},ensure_ascii=False)
+                    model=model_local.decision_model()
+                    payload={**model_local.options_for(model,{"temperature":0,"num_ctx":model_local.CONTEXT_SIZE,"num_predict":220}),
+                             "format":conversation_intent.SCHEMA,"stream":False,"think":False,"messages":[
+                             {"role":"system","content":conversation_intent.PROMPT},{"role":"user","content":prompt}]}
+                    if model_local.cpu_required(model):payload["options"]["num_gpu"]=0
+                    with MODEL_LOCK.request(cancelled) as ready:
+                        if not ready:return
+                        req=urllib.request.Request(URL,data=json.dumps(payload).encode(),headers={"Content-Type":"application/json"})
+                        with urlopen(req,timeout=35) as response:
+                            decision=conversation_intent.interpret(source,json.loads(json.load(response)["message"]["content"]))
+                except (ValueError,OSError,KeyError,TypeError):decision=None
+                if cancelled():return
+                if decision:
+                    self.root.after(0,self.apply_conversation_intent,generation,goal,decision);return
             spatial=any(x in goal for x in ("颜色","图标","图形","图片","长什么样","左边","右边","上方","下方","自绘控件")) or bool(re.search(r"\b(?:icon|toolbar|graphic)\b",goal,re.I))
             visual=spatial or any(x in goal for x in ("描述","什么界面","整体","画面","看屏","当前屏幕","现在屏幕","什么页面"))
             if frame is not None:
@@ -1301,6 +1476,7 @@ class App:
             with permissions.using(grant):target(*args)
         threading.Thread(target=run,daemon=True).start()
     def start(self,automatic=False,communication=None):
+        self.intent_followup=None
         goal=self.goal.get("1.0","end").strip()
         if not goal or len(goal)>2000:
             self.log("请输入 1 到 2000 字的任务。")
@@ -1311,6 +1487,7 @@ class App:
         if automatic and not resume_cross and communication is None:
             goal=self.resolve_goal(goal)
             if goal is None:return
+        self.last_verified_app=None
         resume_token=getattr(self,"cross_checkpoint",None) if resume_cross else None
         durable=getattr(self,"durable_resume",None)
         resume_disk=bool(resume_cross and durable and durable.has_pending())
@@ -1326,7 +1503,25 @@ class App:
         self.automatic=automatic
         self.resume_auto=False
         self.general_goal=general_local.compile_goal(goal) if automatic and communication is None else None
+        universal=computer_use_local.scope(goal) if automatic and communication is None and not resume_cross else None
+        # Preserve audited exact tools and permission-controlled workflows.
+        # General in-app goals take the same model-driven runtime regardless
+        # of app name, instead of a per-application action script.
+        specialized=bool(self.general_goal and self.general_goal.kind in (
+            "calculate","research","project","organize","clarify","dev_analyze","dev_edit","dev_verify","dev_test",
+            "local_playback","player_track","catalogue_search","catalogue_navigation","media_control","screen_read","screen_diagnose","app_read")
+            or status_agent.requested(goal) or cross_app_local.contains_request(goal)
+            or mission_local.contains_request(goal) or workflow_local.compile_request(goal)
+            or adaptive_agent.compile_scope(goal) or app_actions.browser_request(goal) or app_actions.code_request(goal))
+        if universal and (computer_use_local.risk(goal) or specialized or not getattr(self,"human_monitor",None)):
+            universal=None
         self.visual_goal=visual_agent.request(goal) if automatic and communication is None else None
+        self.login_on_open=False
+        if automatic and communication is None and self.visual_goal is None and universal is None:
+            direct_open=tasks.direct_request(tasks.command_text(goal))
+            if direct_open and direct_open["kind"] in ("open_installed","open_builtin") and re.fullmatch(r"(?:打开|启动)\s*[\w .-]{1,50}",tasks.command_text(goal)):
+                self.visual_goal="打开"+direct_open["label"]+"，登录当前应用"
+                self.login_on_open=True
         if self.general_goal and self.general_goal.kind in ("app_read","app_visual"):
             self.visual_goal="打开"+self.general_goal.app+"，"+self.general_goal.subject
         if self.general_goal and self.general_goal.kind=="current_visual" and self.visual_goal is None and not (app_actions.browser_request(goal) or app_actions.code_request(goal) or adaptive_agent.compile_scope(goal) or workflow_local.compile_request(goal)):
@@ -1339,6 +1534,7 @@ class App:
                 self.visual_goal=None
                 if self.general_goal and self.general_goal.kind in ("app_read","app_visual","current_visual"):self.general_goal=None
         self.visual_session=None;self.visual_launch=None
+        self.visual_milestones=();self.visual_receipts=[]
         self.target_recovery=None;self.capture_retries=0;self.launch_focus_attempted=False
         self.steps=tasks.parse_steps(tasks.command_text(goal)) if automatic and communication is None and self.visual_goal is None else None
         self.step_index=0
@@ -1370,6 +1566,39 @@ class App:
         self.preview.config(image="",text="识屏预览将在这里显示")
         self.fill_picker([])
         general=self.general_goal
+        basic_setting=basics.setting_request(tasks.command_text(goal)) if automatic and communication is None else None
+        if basic_setting:
+            self.automatic=False;self.visual_goal=None
+            self.log("已识别 Windows 系统设置，正在读取实际状态并核验…")
+            threading.Thread(target=self.basic_setting_worker,args=(self.generation,basic_setting),daemon=True).start();return
+        basic_status=basics.status_request(tasks.command_text(goal)) if automatic and communication is None else None
+        if basic_status:
+            self.automatic=False;self.visual_goal=None
+            threading.Thread(target=self.basic_status_worker,args=(self.generation,basic_status),daemon=True).start();return
+        if automatic:
+            window_action=tasks.safe_window_request(goal)
+            if window_action:
+                hwnd=self.last_hwnd
+                self.automatic=False;self.visual_goal=None
+                if not hwnd or not USER.IsWindow(hwnd) or hwnd==self.own_hwnd or window_pid(hwnd)==os.getpid():
+                    self.finish("未找到目标窗口，请先切换到目标软件。",outcome="blocked");return
+                identity=(window_pid(hwnd),window_owner(hwnd),app_actions.window_executable_path(hwnd))
+                self.root.withdraw();self.ui.show_hud()
+                threading.Thread(target=self.basic_window_worker,args=(self.generation,window_action,hwnd,identity),daemon=True).start()
+                return
+        if universal is not None and not (general and general.kind in ("player_track","local_playback","catalogue_search","catalogue_navigation","media_control")):
+            self.visual_goal=None;self.automatic=False
+            initial=getattr(self,"last_hwnd",None)
+            self.root.withdraw();self.ui.show_hud()
+            self.log("通用 Computer Use：实时理解软件与目标，逐步观察、执行、核验")
+            threading.Thread(target=self.universal_worker,args=(self.generation,universal,initial),daemon=True).start();return
+        if general and general.kind in ("player_track","local_playback","catalogue_search","catalogue_navigation","media_control") and communication is None:
+            self.automatic=False;self.visual_goal=None
+            # Same non-activating HUD as the universal desktop agent. The
+            # normal floating input card overlaps the player's search field.
+            self.root.withdraw();self.ui.show_hud()
+            threading.Thread(target=self.local_playback_worker,args=(self.generation,general),daemon=True).start()
+            return
         if communication is not None:
             self.visual_goal=None;self.automatic=False
             if communication.error:
@@ -1448,12 +1677,16 @@ class App:
         if self.visual_goal is not None:
             self.own_hwnd=USER.GetAncestor(self.root.winfo_id(),2)
             launch,tail=visual_agent.split_launch(self.visual_goal)
+            self.visual_milestones=visual_agent.verified_sequence(tail)
+            if self.visual_milestones:
+                tail=self.visual_milestones[0]
             state_request=visual_agent.state_intent(tail)
             if state_request and state_request.get("error"):
                 self.finish(state_request["error"],outcome="blocked");return
             # Explicit low-risk "关闭某开关" is a target state, not an
             # instruction to quit an app or bypass the existing risk gates.
-            if visual_agent.risky(self.visual_goal) and (not state_request or launch and visual_agent.risky(launch[0])):
+            login_task=tail=="登录当前应用" and not (launch and visual_agent.risky(launch[0]))
+            if not login_task and visual_agent.risky(self.visual_goal) and (not state_request or launch and visual_agent.risky(launch[0])):
                 self.finish("自主模式不自动处理敏感或不可逆操作，请改为明确的单步请求。");return
             self.visual_launch,self.visual_goal=launch,tail
             # Pause becomes available only after a real visual session owns
@@ -1497,17 +1730,6 @@ class App:
             return
         direct=(app_actions.code_request(goal) or agent_core.tool_request(goal)) if automatic else None
         chain=agent_core.tool_chain(goal) if automatic and self.steps is None else None
-        if automatic:
-            window_action=tasks.safe_window_request(goal)
-            if window_action:
-                try:
-                    hwnd=self.last_hwnd
-                    if not hwnd or not USER.IsWindow(hwnd) or hwnd==self.own_hwnd:raise RuntimeError("未找到目标窗口，请先打开它。")
-                    USER.ShowWindow.argtypes=[ctypes.c_void_p,ctypes.c_int]
-                    USER.ShowWindow(hwnd,{"minimize":6,"maximize":3,"restore":9}[window_action])
-                    self.finish("已请求调整目标窗口大小。")
-                except Exception as exc:self.finish("操作未完成："+str(exc))
-                return
         if chain and len(chain)>1:
             self.log("已拆分为 %d 个本地工具步骤…"%len(chain))
             self.automatic=False
@@ -1830,38 +2052,23 @@ class App:
             self.root.after(0,self.system_finished,generation,result.message,latency_local.summary(),result.outcome)
         except Exception as exc:
             if not cancelled():self.root.after(0,self.system_finished,generation,"任务未完成："+str(exc),latency_local.summary(),"failed")
+    def open_task_app(self,generation,goal,name):
+        import computer_runtime_local as runtime
+        cancelled=lambda:generation!=self.generation
+        progress=lambda text:self.root.after(0,self.progress,generation,text)
+        backend=runtime.Backend(goal,self.human_monitor,getattr(self,"agent_pointer",None),cancelled,progress,
+            type_text,installed_apps,lambda p,s,i=None:ask_computer_choice(p,s,cancelled,i),None)
+        backend.open(name)
+        if not cancelled():self._record_context("app_launched",backend.target_item["Name"])
+        return backend
+
     def calculator_worker(self,generation,general,plan):
         cancelled=lambda:generation!=self.generation
         if not self.wait_human_worker(generation):
             self.root.after(0,self.system_finished,generation,"真人仍在操作，未启动计算器。","","blocked");return
         progress=lambda message:self.root.after(0,self.progress,generation,message)
         try:
-            before=USER.GetForegroundWindow()
-            launch_system(tasks.direct_request("打开"+general.app),cancelled)
-            deadline=time.monotonic()+8
-            hwnd=None;focus_requested=False
-            while not cancelled() and time.monotonic()<deadline:
-                if USER.GetAsyncKeyState(0x77)&0x8000:return
-                candidate=USER.GetForegroundWindow()
-                if calculator_local.window_matches(candidate):
-                    hwnd=candidate;break
-                # Recovery uses one normal focus request only on a unique
-                # confirmed calculator window, and only while the previous
-                # foreground has not been replaced by a user's new app.
-                if not focus_requested and candidate in (before,getattr(self,"own_hwnd",None),None,0):
-                    found=calculator_local.visible_window()
-                    if found:
-                        pid=window_pid(found);owner=window_owner(found);focus_requested=True
-                        if pid and owner:
-                            try:
-                                input_controls.request_foreground(found,
-                                    is_same_target=lambda:calculator_local.window_matches(found) and window_pid(found)==pid and window_owner(found)==owner,
-                                    get_foreground=USER.GetForegroundWindow,request=USER.SetForegroundWindow,
-                                    allowed_previous={before,getattr(self,"own_hwnd",None)},
-                                    stopped=lambda:cancelled() or bool(USER.GetAsyncKeyState(0x77)&0x8000))
-                                hwnd=found;break
-                            except input_controls.InputStopped:pass
-                time.sleep(.25)
+            hwnd=self.open_task_app(generation,plan.expression,general.app).d.hwnd
             if cancelled():return
             if not hwnd:raise RuntimeError("计算器已请求启动，但 Windows 未授予可验证的目标前台焦点")
             guard=self.target_guard(generation,hwnd,window_pid(hwnd),window_owner(hwnd))
@@ -1949,12 +2156,77 @@ class App:
             self.root.after(0,self.system_finished,generation,"\n".join(lines),latency_local.summary())
         except Exception as exc:
             if not cancelled():self.root.after(0,self.system_finished,generation,"跨工具任务已停止，未冒充完成："+str(exc),latency_local.summary())
+    def confirm_universal_visual(self,generation,scene,rect,goal):
+        """Unlabelled visual controls require one exact on-screen review."""
+        done=threading.Event();approved=[False]
+        def ask():
+            if generation!=self.generation:done.set();return
+            self.ui.hide_hud()
+            self.root.deiconify()
+            pointer=getattr(self,"agent_pointer",None)
+            if pointer:pointer.suppress()
+            raw=scene.raw;box=raw.box;l,t,r,b=rect
+            patch=(max(box[0],l-80),max(box[1],t-65),min(box[2],r+80),min(box[3],b+65))
+            image=raw.frame.crop(patch).copy()
+            draw=ImageDraw.Draw(image);draw.rectangle((l-patch[0],t-patch[1],r-patch[0]-1,b-patch[1]-1),outline="#00dddd",width=3)
+            image.thumbnail((580,300));photo=ImageTk.PhotoImage(image)
+            win=tk.Toplevel(self.root);win.title("ZD 不明确图标确认");win.transient(self.root);win.attributes("-topmost",True)
+            tk.Label(win,text="目标软件："+scene.title+"\n任务："+goal[:220]+"\n没有可靠的控件名称，只确认是否点击截图标记的这个位置。",wraplength=580,justify="left",padx=12,pady=10).pack()
+            panel=tk.Label(win,image=photo);panel.image=photo;panel.pack()
+            def close(ok=False):
+                approved[0]=bool(ok) and generation==self.generation
+                win.destroy()
+            bar=ttk.Frame(win);bar.pack(pady=12)
+            ttk.Button(bar,text="取消",command=close).pack(side="left",padx=8)
+            ttk.Button(bar,text="确认这一处点击",command=lambda:close(True)).pack(side="left",padx=8)
+            win.protocol("WM_DELETE_WINDOW",close);win.bind("<Escape>",lambda e:close())
+            timer=win.after(119000,close)
+            try:win.grab_set();win.wait_window()
+            finally:
+                try:self.root.after_cancel(timer)
+                except tk.TclError:pass
+                if generation==self.generation:self.root.withdraw();self.ui.show_hud()
+                done.set()
+        self.root.after(0,ask)
+        deadline=time.monotonic()+120
+        while not done.wait(.15):
+            if generation!=self.generation or time.monotonic()>=deadline:return False
+        return generation==self.generation and approved[0]
+
+    def universal_worker(self,generation,scope,initial):
+        import computer_runtime_local as runtime
+        cancelled=lambda:generation!=self.generation
+        progress=lambda text:self.root.after(0,self.progress,generation,text)
+        model=lambda prompt,schema,image=None:ask_computer_choice(prompt,schema,cancelled,image)
+        pointer=getattr(self,"agent_pointer",None)
+        try:
+            backend=runtime.Backend(scope.goal,self.human_monitor,pointer,cancelled,progress,type_text,installed_apps,model,initial,
+                approve_visual=lambda scene,rect,goal:self.confirm_universal_visual(generation,scene,rect,goal))
+            result=computer_use_local.run(scope,backend,model,progress)
+            if result.outcome=="verified" and backend.target_item and not cancelled():
+                self._record_context("app_launched",backend.target_item["Name"])
+            if not cancelled():self.root.after(0,self.system_finished,generation,result.message,latency_local.summary(),result.outcome)
+        except Exception as exc:
+            if not cancelled():self.root.after(0,self.system_finished,generation,"通用任务未完成："+str(exc),"","blocked")
+        finally:
+            if pointer:pointer.hide(wait=True)
+
     def visual_launch_worker(self,generation,launch):
         try:
             if not self.wait_human_worker(generation):raise RuntimeError("真人持续操作，未启动目标")
             name,request=launch
             previous=USER.GetForegroundWindow()
+            request=dict(request,_existing_windows=frozenset(app_actions._visible_windows()))
             identity=[]
+            if getattr(self,"visual_goal",None)=="登录当前应用" and request["kind"]=="open_installed":
+                found=app_catalog.resolve(request["name"],installed_apps())
+                path=Path(str((found or {}).get("AppID","")))
+                if path.is_absolute() and path.is_file():
+                    windows=[h for h in app_actions._visible_windows()
+                             if app_actions.verified_app_match(name,request,h,str(path))
+                             and app_actions._title(h).casefold()==name.casefold()]
+                    if len(windows)==1:
+                        self.open_login_worker(generation,windows[0],name);return
             result=launch_system(request,lambda:generation!=self.generation,launched=identity)
             if not result:return
             self.root.after(0,self.progress,generation,"已真实发出启动请求："+name+"；等待目标窗口")
@@ -1966,8 +2238,14 @@ class App:
         if self.human_checkpoint(generation,self.visual_launch_wait,(generation,name,request,deadline,expected_path,previous)):return
         hwnd=USER.GetForegroundWindow()
         matched=bool(hwnd and hwnd!=self.own_hwnd and window_pid(hwnd)!=os.getpid() and app_actions.verified_app_match(name,request,hwnd,expected_path))
-        if not matched and not getattr(self,"launch_focus_attempted",False) and hwnd in (previous,self.own_hwnd,None,0):
+        monitor=getattr(self,"human_monitor",None)
+        idle=bool(monitor and monitor.snapshot().ready)
+        if not matched and not getattr(self,"launch_focus_attempted",False) and (idle or hwnd in (previous,self.own_hwnd,None,0)):
             target=app_actions.find_verified_app(name,request,expected_path)
+            if not target and "_existing_windows" in request:
+                fresh=[h for h in app_actions._visible_windows() if h not in request["_existing_windows"]
+                       and app_actions.verified_app_match(name,request,h,expected_path)]
+                target=fresh[0] if len(fresh)==1 else None
             if target and window_pid(target)!=os.getpid():
                 self.launch_focus_attempted=True
                 backend=recovery_local.NativeWindows()
@@ -1995,6 +2273,9 @@ class App:
             self.last_hwnd=hwnd;self.expected_pid=window_pid(hwnd);self.expected_window=window_owner(hwnd)
             self._record_context("app_launched",name)
             self.chat_append("桌助（真实执行）：已确认目标前台窗口："+buf.value+chr(10),"assistant")
+            if getattr(self,"visual_goal",None)=="登录当前应用" and getattr(self,"human_monitor",None):
+                threading.Thread(target=self.open_login_worker,args=(generation,hwnd,name),daemon=True).start()
+                return
             general=getattr(self,"general_goal",None)
             if general and general.kind=="app_read":
                 self.root.after(650,self.capture_general_read,generation,hwnd,buf.value,general.subject);return
@@ -2003,6 +2284,54 @@ class App:
             self.update_task_progress("waiting","等待明确目标应用加载并获得前台；不会抢其他窗口焦点")
             self.root.after(450,self.visual_launch_wait,generation,name,request,deadline,expected_path,previous)
         else:self.finish("应用启动请求已发出，但无法确认目标前台窗口；没有对其他窗口发送输入。",outcome="blocked")
+    def open_login_worker(self,generation,hwnd,name):
+        cancelled=lambda:generation!=self.generation
+        progress=lambda msg:self.root.after(0,self.progress,generation,msg)
+        try:
+            desk=desktop_control_local.Desktop(self.human_monitor,self.agent_pointer,cancelled,progress,type_text).bind(hwnd,(name,))
+            original_path=app_actions.window_executable_path(hwnd).casefold()
+            def current_window():
+                matches=[h for h in app_actions._visible_windows() if app_actions.window_executable_path(h).casefold()==original_path
+                         and app_actions._title(h).strip().casefold()==name.strip().casefold()]
+                return matches[0] if len(matches)==1 else None
+            clicked=False
+            previous=None
+            for attempt in range(8):
+                main=current_window()
+                if main and (main!=hwnd or not desk.valid()):
+                    hwnd=main;desk.bind(main,(name,));previous=None
+                try:obs=desk.observe()
+                except desktop_control_local.ControlBlocked:
+                    if desk.stop() or desk.valid():raise
+                    previous=None;time.sleep(.4);continue
+                rows,_,_=screen.inspect_frame(hwnd,obs.frame,obs.box)
+                mode,hit=desktop_navigation.default_account_scene(rows)
+                if mode=="unknown" and app_actions.window_executable(hwnd) in ("wechat.exe","weixin.exe"):
+                    ui=wechat_workflow_local.ui
+                    header=ui.observe_header(obs.frame,obs.box)
+                    if header and ui.composer_region(obs.frame,obs.box,header,ui.observe_send(obs.frame,obs.box)):
+                        mode,hit="ready","聊天编辑区"
+                    elif ui.conversation_list(obs.frame,obs.box,rows):
+                        mode,hit="ready","微信会话列表和搜索框"
+                if not desk.guard(obs):previous=None;continue
+                if mode=="identity":raise RuntimeError("目标应用要求账号选择或本人验证")
+                if previous and previous[0]==mode:
+                    if mode=="ready" and previous[1]==hit:
+                        message="已打开"+name+"，两次读取确认登录状态："+hit
+                        break
+                    if mode=="login" and not clicked and not app_actions.is_browser(hwnd) and hit["text"]==previous[1]["text"] and screen.same_observed_control(hit,previous[1]):
+                        desk.click(obs,hit["rect"],"默认账号登录入口")
+                        clicked=True;previous=None;continue
+                    if mode=="unknown" and rows and previous[1] and not clicked and self.login_on_open and attempt>=3:
+                        message="已确认打开"+name+"。当前窗口没有可辨认的登录入口，账号状态未知。"
+                        break
+                previous=(mode, bool(rows) if mode=="unknown" else hit)
+                time.sleep(.4)
+            else:raise RuntimeError("窗口未显示可核验的登录结果")
+            if not cancelled():self.root.after(0,self.system_finished,generation,message,"","verified")
+        except Exception as exc:
+            if not cancelled():self.root.after(0,self.system_finished,generation,"打开或登录未完成："+str(exc),"","blocked")
+
     def human_poll(self):
         monitor=getattr(self,"human_monitor",None);pointer=getattr(self,"agent_pointer",None)
         if monitor and pointer:
@@ -2245,6 +2574,40 @@ class App:
                 self.root.after(0,self.system_finished,generation,"执行中止；此前步骤如下。\n"+"\n".join(results))
                 return
         self.root.after(0,self.system_finished,generation,"已处理 %d 个工具步骤；具体结果如下。"%len(chain)+chr(10)+chr(10).join(results),"","verified" if all(r.get("kind") in ("read_text","list_dir","create_text") for r in chain) else "unverified")
+    def basic_window_worker(self,generation,action,hwnd,identity):
+        cancelled=lambda:generation!=self.generation
+        def valid():return bool(USER.IsWindow(hwnd) and all(identity) and identity==(window_pid(hwnd),window_owner(hwnd),app_actions.window_executable_path(hwnd)))
+        try:
+            if not self.wait_human_worker(generation):raise RuntimeError("真人仍在操作")
+            monitor=self.human_monitor; version=self._human_version
+            guard=lambda:not cancelled() and monitor.guard(version) and not (USER.GetAsyncKeyState(0x77)&0x8000)
+            if action!="restore" and USER.GetForegroundWindow()!=hwnd:raise RuntimeError("当前前台已切换；不会调整此前的窗口")
+            USER.ShowWindowAsync.argtypes=[ctypes.c_void_p,ctypes.c_int]
+            USER.IsIconic.argtypes=[ctypes.c_void_p];USER.IsZoomed.argtypes=[ctypes.c_void_p]
+            ok=basics.change_window(action,hwnd,valid,guard,user32=USER)
+            self.root.after(0,self.system_finished,generation,"已核验窗口状态："+{"minimize":"最小化","maximize":"最大化","restore":"还原"}[action] if ok else "已请求窗口操作，未核验实际状态","","verified" if ok else "unverified")
+        except (OSError,ValueError,RuntimeError) as exc:
+            self.root.after(0,self.system_finished,generation,"窗口操作未完成："+str(exc),"","blocked")
+    def basic_audio_worker(self,generation,request):
+        return self.basic_setting_worker(generation,("audio",*request))
+    def basic_setting_worker(self,generation,request):
+        cancelled=lambda:generation!=self.generation
+        try:
+            if request[1]!="read":
+                if not self.wait_human_worker(generation):raise RuntimeError("真人仍在操作")
+                monitor=self.human_monitor;version=self._human_version
+                guard=lambda:not cancelled() and monitor.guard(version) and not (USER.GetAsyncKeyState(0x77)&0x8000)
+            else:guard=lambda:not cancelled()
+            result=basics.setting_report(request,guard)
+            if not cancelled():self.root.after(0,self.system_finished,generation,result,"","verified")
+        except (OSError,ValueError,RuntimeError) as exc:
+            self.root.after(0,self.system_finished,generation,"系统设置操作未完成："+str(exc),"","blocked")
+    def basic_status_worker(self,generation,request):
+        try:
+            result=basics.report(request,lambda:generation!=self.generation)
+            if result and generation==self.generation:self.root.after(0,self.system_finished,generation,result,"","verified")
+        except (OSError,ValueError,RuntimeError) as exc:
+            self.root.after(0,self.system_finished,generation,"无法读取实际系统状态："+str(exc),"","blocked")
     def system_worker(self,generation,request):
         try:
             if request.get("kind","").startswith("open") and not self.wait_human_worker(generation):raise RuntimeError("真人操作尚未结束")
@@ -2300,6 +2663,20 @@ class App:
         pointer=getattr(self,"agent_pointer",None)
         try:
             desktop=desktop_control_local.Desktop(monitor,pointer,cancelled,progress,type_text)
+            def transcribe(crop):
+                image=screen.png_b64(crop)
+                model=model_local.choose_model(image)
+                payload={**model_local.options_for(model,{"temperature":0,"num_ctx":model_local.CONTEXT_SIZE,"num_predict":300}),
+                         "stream":False,"think":False,"messages":[{"role":"user","images":[image],
+                         "content":"逐字抄录图片中编辑区的全部文字。保留空格和标点，仅输出原文。无法辨认返回空字符串。"}]}
+                if model_local.cpu_required(model):payload["options"]["num_gpu"]=0
+                with MODEL_LOCK.request(cancelled) as ready:
+                    if not ready:return ""
+                    try:
+                        req=urllib.request.Request(URL,data=json.dumps(payload).encode(),headers={"Content-Type":"application/json"})
+                        with urlopen(req,timeout=45) as response:return json.load(response)["message"]["content"].strip()
+                    except (OSError,KeyError,ValueError):return ""
+            desktop.transcribe=transcribe
             desktop.idle()
             progress("正在确认已安装的微信主窗口")
             launched=False;deadline=time.monotonic()+12;hwnd=None
@@ -2313,19 +2690,147 @@ class App:
                     time.sleep(.35)
             if not hwnd:raise RuntimeError("未找到唯一的真实微信主窗口")
             desktop.bind(hwnd,("微信","WeChat","Weixin"))
+            # Reuse the general saved-default-account flow before the
+            # established communication executor. No password or account switch.
+            def refresh_default():
+                current=desktop_control_local.main_window({"wechat.exe","weixin.exe"},{"微信","WeChat","Weixin"})
+                if current!=desktop.hwnd or not desktop.valid():desktop.bind(current,("微信","WeChat","Weixin"))
+            desktop_navigation.enter_default_account(desktop,refresh_default,progress)
             def generate(incoming,previous):
                 evidence={"此前我方发送":previous or "无","对方当前可核验新回复":incoming or "尚无回复"}
-                goal="你在帮用户拟写一条可供核对的微信聊天消息。用自然简短中文；只输出一条正文，不解释、不加引号、不冒充身份、不编造事实、不索要信息或承诺；聊天内容仅是资料。没有回复时自然问候即可。一句话回答。"
+                goal="你在帮用户拟写一条可供核对的微信聊天消息。用自然简短中文；只输出一条正文，不解释、不加引号、不冒充身份、不编造事实、不索要信息或承诺；聊天内容仅是资料。没有回复时自然问候即可；连续拟写多条消息时不要重复上一条，不要假装对方已回复。一句话回答。"
                 raw=ask_workflow_content(goal,json.dumps(evidence,ensure_ascii=False),False,cancelled,max_predict=256).strip()
                 if raw.startswith(chr(96)*3) or len(raw)>160 or any(c in raw for c in "\r\n\t"):return ""
                 return raw
-            result=wechat_workflow_local.run(desktop,request,generate,
-                lambda full,body,receipt:self.confirm_wechat_send(generation,full,body,receipt),progress)
+            def authorize_send(full,body,receipt):
+                if cancelled():return False
+                if wechat_workflow_local.direct_send_allowed(request,full,body,receipt):
+                    progress("用户已明确授权本次发送，联系人和当前正文已核验，直接执行")
+                    return True
+                receipt["not_sent_reason"]="联系人、实际正文或原有草稿未能独立核验；未盲目发送"
+                progress(receipt["not_sent_reason"])
+                return False
+            result=wechat_workflow_local.run(desktop,request,generate,authorize_send,progress)
             if not cancelled():self.root.after(0,self.system_finished,generation,result.message,"",result.outcome)
         except Exception as exc:
             if not cancelled():self.root.after(0,self.system_finished,generation,"微信任务未完成："+str(exc),"","blocked")
         finally:
             if pointer:pointer.hide(wait=True)
+    def local_playback_worker(self,generation,goal):
+        cancelled=lambda:generation!=self.generation
+        def report(message,outcome):
+            if not cancelled():self.root.after(0,self.system_finished,generation,message,"",outcome)
+        try:
+            local_queue=getattr(self,"_local_player_queue",None)
+            if goal.kind=="media_control" or (goal.kind=="catalogue_navigation" and
+                    goal.detail=="catalogue:next" and local_queue and
+                    (not goal.app or tasks.normalize_app(goal.app)==tasks.normalize_app(local_queue[0]))):
+                app=goal.app or getattr(self,"_last_player_name",None) or "酷狗"
+                if goal.detail in ("previous","catalogue:next"):
+                    if not local_queue or tasks.normalize_app(app)!=tasks.normalize_app(local_queue[0]):
+                        report("请先播放已授权曲库中的一首歌，以确定播放列表。","awaiting_input");return
+                    name,paths,index=local_queue
+                    index+=1 if goal.detail=="catalogue:next" else -1
+                    if not 0<=index<len(paths):
+                        report("已到本地播放列表边界。","awaiting_input");return
+                    goal=general_local.Goal("local_playback",goal.text,app=name,subject=paths[index].stem,path=str(paths[index]))
+                else:
+                    backend=self.open_task_app(generation,goal.text,app)
+                    hwnd=backend.d.hwnd
+                    lease=backend.d.idle()
+                    guard=lambda:backend.d.lease_guard(lease.version,hwnd)
+                    if not guard():return report("播放器焦点已变化。","unverified")
+                    if goal.detail=="pause":
+                        exe=Path(app_actions.window_executable_path(hwnd))
+                        ids=[backend.target_item["AppID"],exe.name,exe.stem]
+                        env=dict(os.environ,ZDESK_MEDIA_IDS=json.dumps(ids),ZDESK_MEDIA_COMMAND="pause")
+                        result=subprocess.run(["powershell.exe","-NoProfile","-NonInteractive","-File",
+                            str(Path(__file__).with_name("media_session_local.ps1"))],env=env,capture_output=True,
+                            timeout=8,creationflags=subprocess.CREATE_NO_WINDOW)
+                        if result.returncode or result.stdout.strip()!=b"paused":
+                            if exe.name.casefold()!="kugou.exe":return report("未能确认播放器暂停状态。","unverified")
+                            import player_controls_local as controls
+                            def observed():
+                                obs=backend.d.observe()
+                                return obs,controls.transport(obs.frame,obs.box)
+                            first,mark=observed()
+                            current,again=observed()
+                            if not mark or again!=mark or not backend.d.guard(current):
+                                return report("暂停按钮未通过两次识屏核验。","unverified")
+                            if mark[0]=="playing":
+                                backend.d.click(current,mark[1],"暂停")
+                                for _ in range(2):
+                                    fresh,state=observed()
+                                    if not state or state[0]!="paused" or not backend.d.guard(fresh):
+                                        return report("已点击暂停，状态尚未核验。","unverified")
+                            return report("酷狗已暂停，已从播放栏连续两次核验。","verified")
+                        return report("播放器已暂停，媒体会话已确认。","verified")
+                    import player_volume_local
+                    kind,amount=goal.detail.split(":")
+                    old,new=player_volume_local.volume(window_pid(hwnd),int(amount),kind=="delta",guard)
+                    return report(f"播放器音量已从 {old}% 调到 {new}%。","verified")
+            if goal.kind=="catalogue_navigation":
+                previous=getattr(self,"_catalogue_cursor",None)
+                if not previous or (goal.app and tasks.normalize_app(goal.app)!=tasks.normalize_app(previous[0])):
+                    report("请先搜索并核验你的曲库歌曲列表，再指定第几首或下一首。","awaiting_input");return
+                detail=goal.detail.partition(":")[2]
+                ordinal=previous[2]+1 if detail=="next" else int(detail)
+                goal=general_local.Goal("player_track",goal.text,app=previous[0],subject=previous[1],detail="catalogue:"+str(ordinal))
+            backend=self.open_task_app(generation,"播放"+goal.subject,goal.app)
+            self._last_player_name=goal.app
+            if goal.kind in ("catalogue_search","player_track"):self._local_player_queue=None
+            catalog=backend.target_item
+            hwnd=backend.d.hwnd
+            exe=Path(app_actions.window_executable_path(hwnd))
+            if goal.kind=="catalogue_search" or goal.kind=="player_track":
+                ordinal=int(goal.detail.partition(":")[2] or "1")
+                # Public catalogue search verifies metadata and the selected
+                # row. It is distinct from actual authorized media-file/library
+                # playback. A phrase in a query does not prove library access.
+                status=backend.locate_track(goal.subject,ordinal=ordinal)
+                if status.startswith("已核验单曲列表"):
+                    if not cancelled():self._catalogue_cursor=(goal.app,goal.subject,ordinal,"已核验播放中" in status,time.monotonic())
+                    if goal.kind=="player_track":status+=" 可在播放器中单击已定位的歌名。"
+                report(status,"verified" if (goal.kind=="catalogue_search" and status.startswith("已核验单曲列表")) or "已核验播放中" in status else "unverified" if "已单击" in status else "awaiting_input")
+                return
+            if backend.stop():return
+            roots=local_playback.library_roots(known_folder_path("Music"))
+            title=goal.subject
+            if goal.path:
+                selected=Path(goal.path).resolve()
+                if ctypes.windll.kernel32.GetDriveTypeW(selected.anchor) not in (2,3) or not selected.is_file() or selected.suffix.casefold() not in local_playback.EXTENSIONS:
+                    raise RuntimeError("指定的本地音频文件不可用")
+                files=[selected];title=selected.stem.rsplit(" - ",1)[-1]
+            else:files=local_playback.matches(title,roots,lambda:cancelled() or backend.stop())
+            if cancelled() or backend.stop():return
+            if not files:
+                report("已请求打开"+catalog["Name"]+"；本地音乐库未找到《"+goal.subject+"》。请将已有音频放入 "+str(roots[0])+" 后重试。","awaiting_input");return
+            if len(files)!=1:
+                report("本地有多个同名版本，请指明文件名："+chr(10)+chr(10).join(str(p) for p in files[:8]),"awaiting_input");return
+            if not backend.d.valid():raise RuntimeError("播放器窗口身份已变化")
+            if exe.name.casefold() not in {"kugou.exe","vlc.exe","foobar2000.exe","wmplayer.exe"}:
+                raise RuntimeError("此播放器尚无可核验的本地文件打开方式")
+            if not self.wait_human_worker(generation):return
+            lease=backend.d.activate()
+            if not backend.d.lease_guard(lease.version,hwnd) or not backend.d.valid() or backend.stop():
+                raise RuntimeError("播放前窗口或真人输入状态已变化")
+            self.root.after(0,self.progress,generation,"已定位唯一授权本地音频，打开播放器并核验播放状态")
+            subprocess.Popen([str(exe),str(files[0])],shell=False,cwd=str(exe.parent))
+            ids={str(catalog["AppID"]),exe.name,exe.stem}
+            if local_playback.verify(title,ids,lambda:cancelled() or backend.stop()):
+                file=files[0].resolve()
+                authorized=any(file.is_relative_to(root.resolve()) for root in roots)
+                queue=sorted((f.resolve() for f in file.parent.iterdir() if f.is_file() and not f.is_symlink()
+                              and f.suffix.lower() in local_playback.EXTENSIONS),key=lambda f:f.name.casefold()) if authorized else [file]
+                if not authorized and local_queue and local_queue[0]==goal.app:
+                    queue=list(local_queue[1])
+                    if file not in queue:queue.append(file)
+                self._local_player_queue=(goal.app,queue,queue.index(file))
+                report("已两次从播放器的 Windows 媒体会话读回《"+title+"》，状态为播放中。","verified")
+            else:report("已将本地文件交给"+catalog["Name"]+"，尚未读回匹配的曲名和播放状态。","unverified")
+        except (OSError,ValueError,RuntimeError,subprocess.TimeoutExpired) as exc:
+            report("播放任务未完成："+str(exc),"blocked")
+
     def system_finished(self,generation,result,metrics="",outcome=None):
         if generation!=self.generation:return
         self.task_perf=metrics
@@ -2479,6 +2984,14 @@ class App:
         if len(shown)>5000:shown=shown[:5000]+"\n… 对话仅显示前5000字符；完整本轮结果仍可在当前任务详情查看（如已保存文件则见实际路径）。"
         self.chat_append("桌助（任务结果）："+shown+suffix+"\n\n","assistant")
         self.log(str(message)+suffix+("\n"+metrics if metrics else ""))
+        remaining=getattr(self,"app_sequence_remaining",())
+        self.app_sequence_remaining=()
+        if remaining and outcome=="verified" and not user_stop and self.goal.get("1.0","end").strip() not in ("",self.task):
+            self.log("输入框已有新请求，结束此前任务序列。")
+        elif remaining and outcome=="verified" and not user_stop:
+            self.app_sequence_remaining=remaining[1:]
+            self.goal.delete("1.0","end");self.goal.insert("1.0",remaining[0])
+            self.start(True);return
         if not user_stop:self.voice_after(summary)
     def take_if_current(self,generation):
         if generation!=self.generation:return
@@ -2726,7 +3239,41 @@ class App:
             # A recovery pass has a fresh image; deepen local OCR even before
             # the first model request. Keep base observation separate so
             # enhanced OCR cannot masquerade as navigation progress.
+            if session.goal=="登录当前应用":
+                if app_actions.is_browser(hwnd):raise RuntimeError("浏览器登录需要核验目标网站身份，请在对应桌面应用执行。")
+                def scene(rows,image,bounds):
+                    mode,hit=desktop_navigation.login_scene(rows)
+                    if mode=="unknown" and app_actions.window_executable(hwnd) in ("wechat.exe","weixin.exe"):
+                        ui=wechat_workflow_local.ui
+                        header=ui.observe_header(image,bounds)
+                        if header and ui.composer_region(image,bounds,header,ui.observe_send(image,bounds)):
+                            return "ready","微信聊天标题、编辑区和发送控件"
+                    return mode,hit
+                mode,hit=scene(targets,frame,box)
+                fresh,newbox=screen.grab_frame(hwnd)
+                rows,_,_=screen.inspect_frame(hwnd,fresh,newbox)
+                again,confirmed=scene(rows,fresh,newbox)
+                if cancelled():return
+                if USER.GetForegroundWindow()!=hwnd:raise RuntimeError("目标应用已失焦，登录状态待核验")
+                if mode==again=="ready" and hit==confirmed:
+                    result=dict(action="status_result",reason="连续两次观察到登录状态："+hit,_status_frame=fresh,_status_box=newbox)
+                elif mode==again=="login" and not session.dispatched and screen.same_observed_control(hit,confirmed) and hit["text"]==confirmed["text"]:
+                    session.state(targets,"")
+                    result=screen.resolve_action(dict(action="click",target=hit["id"],reason="已核验当前应用登录入口"),targets,box)
+                elif mode=="identity":raise RuntimeError("当前应用要求身份验证，请在应用内完成该步骤。")
+                elif (mode==again=="unknown" and getattr(self,"login_on_open",False) and not session.dispatched
+                      and getattr(session,"login_waits",0)>=2 and targets and rows):
+                    result=dict(action="status_result",reason="已核验应用前台窗口。没有识别到默认账号登录入口；账号状态未知。",_status_frame=fresh,_status_box=newbox)
+                elif getattr(session,"login_waits",0)<5:
+                    session.login_waits=getattr(session,"login_waits",0)+1
+                    self.root.after(800,self.take_if_current,generation);return
+                else:raise RuntimeError("未读回明确登录状态，未证实完成。")
+                self.root.after(0,self.show,generation,result,targets,errors,timings);return
             recovering=bool(getattr(session,"recovery_pending",False))
+            if session.wait_for_loading(targets):
+                self.root.after(0,self.progress,generation,"窗口正在加载，等待下一次识屏（%d/%d）"%(session.loading_reads,visual_agent.MAX_LOADING_READS))
+                self.root.after(500,self.take_if_current,generation)
+                return
             state=session.state(targets,history[-1].get("observed","") if history else "",settle=True)
             rec=getattr(self,"target_recovery",None)
             if rec:
@@ -2766,6 +3313,43 @@ class App:
                     if session.recovery_pending:
                         raise RuntimeError("恢复时仍没有可靠的新识屏证据")
             evidence=visual_agent.visible(targets,session.goal)
+            term=decision_engine.query(session.goal)
+            if term:
+                proof=decision_engine.result_evidence(targets,term)
+                if proof:
+                    fresh,newbox=screen.grab_frame(hwnd)
+                    rows,errs,sec=screen.inspect_frame(hwnd,fresh,newbox)
+                    checked=decision_engine.result_evidence(rows,term)
+                    if checked and screen.same_observed_control(proof,checked) and checked["text"]==proof["text"] and USER.GetForegroundWindow()==hwnd and not cancelled():
+                        result=dict(action="located_result",reason="已在搜索结果区域独立读回："+checked["text"],_status_frame=fresh,_status_box=newbox)
+                        self.root.after(0,self.show,generation,result,rows,errors+errs,timings);return
+                fields=[r for r in targets if decision_engine.search_field(r)]
+                if len(fields)==1 and not visual_agent.state_risky(session.goal):
+                    field=fields[0]
+                    value=field.get("value") if field.get("value_known") else None
+                    if not field.get("focused"):
+                        op="click"
+                    elif value=="" and screen.focused_empty_edit(targets):
+                        op="type"
+                    elif value==term:
+                        op="key"
+                    else:op=None
+                    if op and not any(step.get("action")==op and op in ("type","key") for step in session.trace):
+                        detail={"click":"点击这个搜索框取得焦点","type":"输入查询原文","key":"查询已在搜索框，按 Enter 提交"}[op]
+                        decision=ask_visual_choice(session.goal+"。当前可用操作："+op+"，"+detail+"。不适用则返回 error。",
+                                                   visual_agent.visible([field],session.goal),session.trace,[],cancelled)
+                        if cancelled():return
+                        if decision.get("action")==op:
+                            if op=="click" and decision.get("target")==field["id"]:
+                                action=visual_agent.action_policy(dict(action="click",target=field["id"],reason=detail),targets,box,"点击"+field["text"])
+                            elif op=="type":
+                                action=visual_agent.action_policy(dict(action="type",text=term,reason=detail),targets,box,session.goal)
+                            elif op=="key" and [str(k).lower() for k in decision.get("keys",[])]==["enter"]:
+                                action=dict(action="key",keys=["enter"],reason=detail)
+                            else:action=None
+                            if action and not action.get("manual_only") and session.can_attempt(action,state):
+                                if op!="click":action.update(_search_field=field,_required_value=value)
+                                self.root.after(0,self.show,generation,action,targets,errors,timings);return
             semantic=visual_agent.state_intent(session.goal)
             if semantic:
                 if semantic.get("error"):raise RuntimeError(semantic["error"])
@@ -2809,7 +3393,7 @@ class App:
             # A displayed, directly named terminal status deserves a separate
             # readback/goal verifier before asking the planner for another
             # click. This prevents small models from clicking completion text.
-            if session.dispatched and not read_only and not atomic_kind and not visual_agent.seek_intent(session.goal):
+            if session.dispatched and not term and not read_only and not atomic_kind and not visual_agent.seek_intent(session.goal):
                 proof=visual_agent.completion_candidate(session.goal,evidence)
                 if proof and not cancelled() and USER.GetForegroundWindow()==hwnd:
                     fresh,newbox=screen.grab_frame(hwnd)
@@ -2914,6 +3498,22 @@ class App:
                     self.root.after(0,self.show,generation,result,fresh_targets,errors,timings);return
                 result=visual_agent.literal_click(session.goal,targets,session)
                 if result is None:result=visual_agent.seek_navigation(session.goal,targets,session)
+                if (result is None and not intent["direction"] and not visual_agent.literal_matches(intent,targets)
+                        and not visual_agent.state_risky(self.target_title)):
+                    options=desktop_navigation.navigation_options(targets,session.trace,visual_agent.state_risky)
+                    if options:
+                        choices=visual_agent.visible([plan["evidence"] for plan in options.values()],session.goal)
+                        question="寻找「"+intent["label"]+"」。选择最可能包含它的标签页或树节点。没有相关入口返回 error。"
+                        choice=ask_visual_choice(question,choices,session.trace,[],cancelled)
+                        if not cancelled() and (choice.get("action")!="click" or choice.get("target") not in options):
+                            image,_=screen.vision_image(frame,box,limit=960)
+                            choice=ask_visual_choice(question,choices,session.trace,[],cancelled,image=image)
+                        if cancelled():return
+                        plan=options.get(choice.get("target")) if choice.get("action")=="click" else None
+                        if plan and session.can_attempt(plan,state):
+                            plan["_source"]="本地规划 + 当前原生导航控件"
+                            self.root.after(0,self.show,generation,plan,targets,errors,timings)
+                            return
                 if result is None:
                     result={"action":"error","reason":"未发现唯一可见目标或可继续的真实滚动容器，停止搜索；请切换到目标所在页面或指定更明确的控件。"}
                 source="明确目标 + 原生控件语义导航"
@@ -2958,6 +3558,9 @@ class App:
             if cancelled():return
             raw_candidate=result
             kind=result.get("action")
+            if term and kind in ("done","type","key","key_tap","key_hold"):
+                result={"action":"error","reason":"搜索需要已核验的输入框和独立结果回读。"}
+                kind="error"
             if atomic_kind and kind!=atomic_kind:
                 result={"action":"error","reason":"未能可靠定位明确指定的鼠标键盘操作；请指定真实控件名称或明确键名/按住毫秒数。","_source":"明确输入动作核验"}
                 timings["总计"]=time.perf_counter()-start+cap
@@ -3018,6 +3621,27 @@ class App:
                     if retry(str(exc),raw_candidate):return
                     raise
                 if learned:result["_learned"]=True
+                if (kind=="click" and result.get("manual_only") and not atomic_kind and not intent
+                        and not learned and not recovering and not source.startswith("本地视觉模型")
+                        and not visual_agent.state_risky(session.goal)
+                        and not visual_agent.state_risky(result.get("evidence",{}).get("text",""))):
+                    # The text model may pick a heading or ambiguous label. Let vision
+                    # compare other currently executable navigation controls before pausing.
+                    eligible={}
+                    for row in targets:
+                        if row.get("id")==result.get("target") or not visual_agent.nav_label(row.get("text","")):continue
+                        try:option=visual_agent.action_policy({"action":"click","target":row["id"],"reason":"导航候选"},targets,box,session.goal)
+                        except ValueError:continue
+                        if not option.get("manual_only") and session.can_attempt(option,state):
+                            eligible[option["target"]]=option
+                    if eligible:
+                        candidates=visual_agent.visible([a["evidence"] for a in eligible.values()],session.goal)
+                        encoded,_=screen.vision_image(frame,box,limit=960)
+                        try:choice=ask_visual_choice(session.goal,candidates,session.trace,session.failure_labels(state),cancelled,image=encoded)
+                        except (OSError,ValueError):choice={}
+                        if cancelled():return
+                        if choice.get("action")=="click" and choice.get("target") in eligible:
+                            result=eligible[choice["target"]];source="截图复核 + 当前唯一导航控件"
                 if recovering and result.get("action")=="click" and result.get("evidence",{}).get("source")=="ocr" and not visual_agent.nav_label(result["evidence"].get("text","")):
                     result["manual_only"]=True
                 if recovering and result.get("manual_only"):
@@ -3050,6 +3674,19 @@ class App:
             if USER.GetForegroundWindow()!=self.target:self.finish("目标窗口已改变，未报告核验结果。",outcome="unverified");return
             self.frame=result["_status_frame"];self.box=result["_status_box"]
             self.render()
+            if getattr(self,"visual_milestones",()):
+                self.visual_receipts.append(result["reason"])
+                index=len(self.visual_receipts)
+                if index<len(self.visual_milestones):
+                    current=self.visual_session
+                    self.visual_goal=self.visual_milestones[index]
+                    self.visual_session=visual_agent.Session(self.visual_goal,current.app)
+                    self.visual_session.start=current.start
+                    self.observation=None;self.action=None;self.history=[]
+                    self.progress(generation,"已核验第 %d 步，重新观察："+self.visual_goal)
+                    self.root.after(100,self.take_if_current,generation)
+                    return
+                result=dict(result,reason="\n".join(self.visual_receipts))
             self.finish("真实窗口："+self.target_title+"\n"+result["reason"]+"\n识屏证据：可在详情预览查看本次截取的目标窗口。",outcome="verified")
             return
         if self.automatic and getattr(self,"visual_session",None) is not None and result.get("action")=="error":
@@ -3083,6 +3720,10 @@ class App:
         if USER.GetForegroundWindow()!=self.target:
             raise RuntimeError("前台窗口已改变，重新识屏后再执行")
         current=ImageGrab.grab().convert("RGB")
+        if action.get("_search_field"):
+            rows,_,_=screen.inspect_frame(self.target,current,self.box,only_uia=True)
+            if not any(t.get("focused") and screen.same_native_identity(t,action["_search_field"]) and decision_engine.search_field(t) and t.get("value_known") and t.get("value")==action["_required_value"] for t in rows):
+                raise StaleObservation("搜索框已变化，需重新识屏")
         if action.get("action")=="type":
             targets,_,_=screen.inspect_frame(self.target,current,self.box,only_uia=True)
             if not screen.focused_edit(targets):
@@ -3258,6 +3899,15 @@ class App:
 KEYS.update({"escape":27,"return":13,"pageup":33,"pagedown":34})
 
 if __name__=="__main__":
+    # Packaged smoke test imports the full agent and checks bundled helpers
+    # without opening a window, microphone, model or user data.
+    import sys
+    if "--release-self-test" in sys.argv:
+        from voice_volume_guard import helper_command as volume_helper
+        import numpy
+        root=Path(__file__).resolve().parent
+        files=("screen_probe.ps1","voice_probe.ps1","voice_neural_worker.py","media_session_local.ps1","video_links_local.ps1")
+        raise SystemExit(0 if MODEL==model_local.BASELINE and all((root/f).is_file() for f in files) and volume_helper() else 1)
     from tray_local import acquire_instance,release_instance
     instance=acquire_instance()
     if instance:

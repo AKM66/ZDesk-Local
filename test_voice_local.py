@@ -5,6 +5,33 @@ import voice_local as voice
 import agent
 
 class VoiceTests(unittest.TestCase):
+    def test_wake_phrase_only_accepts_a_leading_call(self):
+        for phrase in ("Hi，高高！","嗨高高","嘿，高 高"):
+            self.assertEqual(voice.wake_tail(phrase),"")
+        self.assertEqual(voice.wake_tail("Hi，高高，打开计算器"),"打开计算器")
+        self.assertIsNone(voice.wake_tail("我刚刚说了嗨高高"))
+
+    def test_wake_standby_ignores_ambient_and_consumes_one_turn(self):
+        app=MagicMock()
+        app.voice_enabled=app.wake_mode=True
+        app.voice_token=3
+        app.wake_until=0
+        app.voice_ptt=app.voice_selfcheck_active=False
+        app.root.state.return_value="normal"
+        app.goal.get.return_value=""
+        def hear(text):
+            agent.App.voice_result(app,3,{"text":text,"backend":"neural","listen_outcome":"speech"},None)
+        hear("打开计算器")
+        app.start_chat.assert_not_called()
+        hear("嗨，高高")
+        app.voice_after.assert_called_once()
+        hear("打开计算器")
+        app.goal.insert.assert_called_once_with("1.0","打开计算器")
+        app.start_chat.assert_called_once()
+        self.assertEqual(app.wake_until,0)
+        hear("打开记事本")
+        app.start_chat.assert_called_once()
+
     def test_clear_command_uses_existing_router(self):
         result={"text":"打开记事本","confidence":.68,"grammar":"command"}
         disposition,text=voice.decision(result,tasks.route_intent)

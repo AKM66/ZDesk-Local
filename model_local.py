@@ -9,12 +9,13 @@ import re
 import threading
 import time
 
-BASELINE = "qwen2.5vl:3b"
+BASELINE = "qwen3.5:4b-q4_K_M"
+LEGACY_BASELINE = "qwen2.5vl:3b"
 # A stable context size keeps Ollama from re-loading when tasks switch from planning to generation.
 CONTEXT_SIZE = 4096
 KEEP_ALIVE = "20m"
-CANDIDATES = {"qwen3.5:4b-q4_K_M", "qwen3.5:9b-q4_K_M", "qwen3:4b-instruct", "nemotron-3.5-bolt:e4b-q4_K_M", BASELINE}
-VISION_MODELS = {"qwen3.5:4b-q4_K_M", "qwen3.5:9b-q4_K_M", "nemotron-3.5-bolt:e4b-q4_K_M", BASELINE}
+CANDIDATES = {"qwen3.5:4b-q4_K_M", "qwen3.5:9b-q4_K_M", "qwen3:4b-instruct", "nemotron-3.5-bolt:e4b-q4_K_M", "ministral-3:8b", "mistral:7b-instruct-v0.3-q4_K_M", BASELINE}
+VISION_MODELS = {"qwen3.5:4b-q4_K_M", "qwen3.5:9b-q4_K_M", "nemotron-3.5-bolt:e4b-q4_K_M", "ministral-3:8b", BASELINE}
 ROOT = Path(sys.executable).parent if getattr(sys, "frozen", False) else Path(__file__).resolve().parent
 PROFILE = ROOT / "model-profile.json"
 
@@ -24,6 +25,8 @@ def load_profile(path=PROFILE):
         if not isinstance(data,dict):raise ValueError("profile is not an object")
         text=data.get("text_model",BASELINE)
         vision=data.get("vision_model",BASELINE)
+        if text==LEGACY_BASELINE:text=BASELINE
+        if vision==LEGACY_BASELINE:vision=BASELINE
         if text not in CANDIDATES or vision not in VISION_MODELS:raise ValueError("unapproved local tag")
         return text,vision
     except (OSError,ValueError,TypeError):
@@ -32,12 +35,29 @@ def load_profile(path=PROFILE):
 def cpu_required(model,path=PROFILE):
     try:
         data=json.loads(Path(path).read_text(encoding="utf-8"))
-        return model in data.get("cpu_models",[]) and model in CANDIDATES
-    except (OSError,ValueError,TypeError,AttributeError):return False
+        return model in data.get("cpu_models",[BASELINE]) and model in CANDIDATES
+    except (OSError,ValueError,TypeError,AttributeError):return model==BASELINE
 
 def choose_model(image=None):
     text,vision=load_profile()
     return vision if image is not None else text
+
+
+def decision_model(image=None):
+    """The installed manifest alone is not approval or ability evidence.
+    Keep the configured profile as default; an explicitly tested optional
+    decision model can be selected independently for text-only planning.
+    """
+    if image is not None:return choose_model(image)
+    try:
+        data=json.loads(PROFILE.read_text(encoding="utf-8"))
+        name=data.get("decision_model")
+        if isinstance(name,str) and name in CANDIDATES:
+            family,tag=name.split(":",1)
+            if (ROOT/"models/manifests/registry.ollama.ai/library"/family/tag).is_file():
+                return name
+    except (OSError,ValueError,TypeError,AttributeError):pass
+    return choose_model(image)
 
 def options_for(model, options):
     payload={"model":model,"options":{**options,"num_ctx":CONTEXT_SIZE}}

@@ -88,6 +88,11 @@ def development_request(s):
 
 def split_app(s):
     s=tasks.command_text(s)
+    scoped=re.fullmatch(r"在[“\"]?([^，,。；;“”\"<>|]{1,50}?)[”\"]?(?:里面|中|里)\s*(?:帮我)?(.+)",s)
+    if scoped and not re.fullmatch(CURRENT,scoped[1]):
+        req=tasks.direct_request("打开"+scoped[1])
+        if req and req["kind"] in ("open_builtin","open_installed") and not WRITE_OR_EXTERNAL.search(scoped[1]):
+            return scoped[1],scoped[2]
     match=APP_SPLIT.fullmatch(s)
     if match:
         app=match[1].strip().removeprefix("我的").strip()
@@ -98,6 +103,8 @@ def split_app(s):
     m=re.match(r"^(?:打开|启动)\s*(?:我的)?\s*",s)
     if m:
         raw=s[m.end():]
+        compact=tasks.compact_app_action(raw)
+        if compact:return compact
         for alias in ALIASES:
             if raw.casefold().startswith(alias.casefold()):
                 remainder=raw[len(alias):].strip()
@@ -128,6 +135,39 @@ def compile_goal(goal):
         if 2<=len(topic)<=160:
             return Goal("research",s,app="浏览器" if s.startswith(("打开","启动")) else "",subject=topic)
     app,tail=split_app(s)
+    command=(tail if app else s).strip()
+    if command in ("暂停","暂停播放","暂停音乐","上一首","播放上一首","切换到上一首"):
+        return Goal("media_control",s,app=app,detail="pause" if "暂停" in command else "previous")
+    change=re.fullmatch(r"(?:把)?(?:播放器)?(?:声音|音量)(?:调)?(大|小|高|低)(?:一点|点|一些)?",command)
+    percent=re.fullmatch(r"(?:把)?(?:播放器)?(?:声音|音量)(?:设为|设置为|调到|调至)(100|[1-9]?\d)[%％]?",command)
+    if change or percent:
+        detail=("delta:"+("10" if change[1] in ("大","高") else "-10")) if change else "volume:"+percent[1]
+        return Goal("media_control",s,app=app,detail=detail)
+    nav=re.fullmatch(r"(?:点击)?(?:播放|切换到|切换)?\s*(?:第([一二三四五六七八九1-9])(?:首|个)(?:音乐|歌曲|单曲)?|(下一首|下一个)(?:音乐|歌曲|单曲)?)",tail if app else s)
+    if nav:
+        digit=nav[1]
+        ordinal=("一二三四五六七八九".index(digit)+1 if digit in "一二三四五六七八九" else int(digit)) if digit else "next"
+        return Goal("catalogue_navigation",s,app=app,detail="catalogue:"+str(ordinal))
+    # Keep the search literal separate from the follow-up media action.
+    # Generalize by the explicit media noun, not a fixed song or app name;
+    # video searches continue through the ordinary computer-use path.
+    music_search=re.fullmatch(r"(?:搜索|查找|搜一下|搜)\s*[《“\"]?([^《》“”\"\\/|<>，,；;\r\n]{1,100}?)[》”\"]?\s*[,，]?\s*(?:并且|并|然后|接着|再)?\s*(?:点击)?播放\s*(?:单曲下的|单曲中的)?(?:第([一二三四五六七八九1-9])首(?:音乐|歌曲|单曲)?|第([一二三四五六七八九1-9])个(?:音乐|歌曲|单曲))",tail)
+    if app and music_search:
+        digit=music_search[2] or music_search[3]
+        ordinal="一二三四五六七八九".index(digit)+1 if digit in "一二三四五六七八九" else int(digit)
+        return Goal("player_track",s,app=app,subject=music_search[1].strip(),detail="catalogue:"+str(ordinal))
+    song_search=re.fullmatch(r"(?:搜索|查找|搜一下|搜)\s*(?:歌曲|单曲|音乐)\s*[《“\"]?([^《》“”\"\\/|<>，,；;\r\n]{1,100}?)[》”\"]?",tail)
+    if app and song_search:
+        return Goal("catalogue_search",s,app=app,subject=song_search[1].strip(),detail="catalogue:1")
+    audio_file=re.fullmatch(r'''播放\s*[“"]?([A-Za-z]:[\\/][^"“”<>|?*\r\n]+\.(?:mp3|flac|wav|m4a|ogg|wma|aac|ape))[”"]?''',tail,re.I)
+    if app and audio_file:
+        return Goal("local_playback",s,app=app,subject=audio_file[1],path=audio_file[1])
+    playback=re.fullmatch(r"(?:播放|放一下|放一首)\s*(?:歌曲\s*)?[《“\"]?([^《》“”\"\\/|<>，；;\r\n]{1,100}?)[》”\"]?",tail)
+    if app and playback and not re.search(r"然后|接着|并且|再播放",tail):
+        title=playback[1].strip()
+        if title.startswith("本地歌曲") and title[4:].strip():
+            return Goal("local_playback",s,app=app,subject=title[4:].strip(" 《》"))
+        return Goal("player_track",s,app=app,subject=title,detail="catalogue:1")
     if app and tail and not WRITE_OR_EXTERNAL.search(tail):
         if ARITH.fullmatch(tail) and tasks.normalize_app(app) in {"计算器","calculator"}:
             return Goal("calculate",s,app=app,subject=tail)
@@ -191,3 +231,10 @@ def clarification(plan):
     if plan.kind=="clarify":return plan.detail
     if plan.kind=="project":return "请明确项目用途、语言和保存目录；生成代码前会展示本次新建的完整文件路径。"
     return "已识别为电脑任务，但目前没有能可靠执行完整要求的计划。请说明目标软件或文件的准确位置，以及希望达到的可核验结果；不会把没有执行的任务当作完成。"
+
+
+def catalogue_followup(source,cursor,last_summary,now):
+    """Only interpret an elliptical 'change one' in a recent verified list."""
+    if tasks.command_text(source) not in ("换一个","换一首","再换一个","再换一首"):return None
+    if not cursor or len(cursor)<5 or not 0<=now-cursor[4]<=300 or "已核验单曲列表" not in str(last_summary):return None
+    return "打开"+cursor[0]+"，播放下一首"

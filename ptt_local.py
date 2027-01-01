@@ -3,6 +3,7 @@ import array
 import ctypes as ct
 from ctypes import wintypes as wt
 import time
+import re
 
 RATE=16000
 MAX_SECONDS=16
@@ -51,6 +52,52 @@ def _caps(dll,device):
     return {"name":" ".join(caps.name.split())[:64],"channels":int(caps.channels)}
 
 
+VIRTUAL_MIC=re.compile(r"todesk|steam streaming|virtual audio|virtual microphone|vb-audio|voicemeeter|remote audio|虚拟|立体声混音|stereo mix",re.I)
+
+def choose_physical(default_name,entries):
+    """Only override a known virtual default with a unique physical mic."""
+    if not VIRTUAL_MIC.search(default_name or ""):return WAVE_MAPPER
+    physical=[(i,name) for i,name in entries if not VIRTUAL_MIC.search(name) and re.search(r"麦克风|microphone|mic in|headset|阵列|array|microphone array",name,re.I)]
+    if len(physical)==1:return physical[0][0]
+    arrays=[(i,name) for i,name in physical if re.search(r"阵列|array",name,re.I)]
+    if len(arrays)==1:return arrays[0][0]
+    raise RuntimeError("Windows 默认输入是虚拟麦克风，但未找到唯一实际麦克风；请在声音设置选择真实输入设备。")
+
+def default_endpoint_name():
+    """Read the default capture endpoint's FriendlyName via Core Audio."""
+    import player_volume_local as av
+    from contextlib import ExitStack
+    class PropertyKey(ct.Structure):
+        _fields_=[("fmtid",ct.c_ubyte*16),("pid",wt.DWORD)]
+    class PropVariant(ct.Structure):
+        _fields_=[("vt",wt.USHORT),("r1",wt.USHORT),("r2",wt.USHORT),("r3",wt.USHORT),("value",ct.c_void_p),("extra",ct.c_void_p)]
+    ole=ct.OleDLL("ole32")
+    with ExitStack() as stack:
+        ole.CoInitialize(None);stack.callback(ole.CoUninitialize)
+        def acquire(fn,*args):
+            obj=av.PTR();av.checked(fn(*args,ct.byref(obj)));stack.callback(av.call(obj,2,ct.c_ulong),obj);return obj
+        enum=acquire(ole.CoCreateInstance,av.guid("bcde0395-e52f-467c-8e3d-c4579291692e"),None,1,av.guid("a95664d2-9614-4f35-a746-de8db63617e6"))
+        dev=acquire(av.call(enum,4,av.HRESULT,ct.c_int,ct.c_int,ct.POINTER(av.PTR)),enum,1,1)
+        store=acquire(av.call(dev,4,av.HRESULT,wt.DWORD,ct.POINTER(av.PTR)),dev,0)
+        key=PropertyKey(av.guid("a45c254e-df1c-4efd-8020-67d146a850e0"),14)
+        value=PropVariant()
+        get=av.call(store,5,av.HRESULT,ct.POINTER(PropertyKey),ct.POINTER(PropVariant))
+        av.checked(get(store,ct.byref(key),ct.byref(value)))
+        try:return ct.wstring_at(value.value) if value.vt==31 and value.value else ""
+        finally:ole.PropVariantClear(ct.byref(value))
+
+def selected_device(dll=None):
+    dll=dll or ct.WinDLL("winmm")
+    dll.waveInGetNumDevs.restype=wt.UINT
+    entries=[]
+    for i in range(int(dll.waveInGetNumDevs())):
+        cap=_caps(dll,i)
+        if cap:entries.append((i,cap["name"]))
+    default=default_endpoint_name()
+    number=choose_physical(default,entries)
+    name=default if number==WAVE_MAPPER else dict(entries)[number]
+    return number,name,default
+
 def device_status():
     """Read-only Wave Mapper capability queries, never create a capture handle.
 
@@ -64,11 +111,16 @@ def device_status():
     if not count:return result
     caps=_caps(dll,WAVE_MAPPER)
     if caps:result["default_mapper"]=caps["name"];result["channels"]=caps["channels"]
+    try:
+        selected,name,default=selected_device(dll)
+        result.update(default_endpoint=default,selected_device=name,selected_id=selected)
+    except (OSError,RuntimeError,ValueError,AttributeError) as exc:
+        selected=WAVE_MAPPER;result["selection_error"]=str(exc)[:180]
     dll.waveInOpen.argtypes=(ct.POINTER(ct.c_void_p),wt.UINT,ct.POINTER(Format),ct.c_size_t,ct.c_size_t,wt.DWORD)
     dll.waveInOpen.restype=wt.UINT
     for rate in SUPPORTED_RATES:
         fmt=Format(1,1,rate,rate*2,2,16,0)
-        code=int(dll.waveInOpen(None,WAVE_MAPPER,ct.byref(fmt),0,0,WAVE_FORMAT_QUERY))
+        code=int(dll.waveInOpen(None,selected,ct.byref(fmt),0,0,WAVE_FORMAT_QUERY))
         if code==0:result["query_rates"].append(rate)
         else:result["format_errors"][str(rate)]=code
     return result
@@ -100,7 +152,7 @@ def pcm_to_16k(raw,source_rate):
     return target.tobytes()
 
 
-def capture_pcm(released,cancelled,ready=lambda:None,metrics=None):
+def capture_pcm(released,cancelled,ready=lambda:None,metrics=None,*,device_id=WAVE_MAPPER):
     """Open only while held; close before returning bytes, even on cancellation.
 
     Optional diagnostic metrics contain device state/times only, never audio.
@@ -128,7 +180,7 @@ def capture_pcm(released,cancelled,ready=lambda:None,metrics=None):
     for rate in SUPPORTED_RATES:
         if aborted():return b"", "silence"
         fmt=Format(1,1,rate,rate*2,2,16,0)
-        code=dll.waveInOpen(ct.byref(handle),WAVE_MAPPER,ct.byref(fmt),0,0,0)
+        code=dll.waveInOpen(ct.byref(handle),device_id,ct.byref(fmt),0,0,0)
         if code==0:break
         if code!=32:check(code,"打开")
     else:check(32,"打开")
@@ -189,3 +241,75 @@ def capture_pcm(released,cancelled,ready=lambda:None,metrics=None):
                 if data is not None:ct.memset(ct.addressof(data),0,ct.sizeof(data))
     pcm=pcm_to_16k(raw,rate)
     return (pcm,"speech") if len(pcm)>=RATE*2//8 else (b"","silence")
+
+def capture_pcm_live(released,cancelled,ready=lambda:None,*,device_id=WAVE_MAPPER,snapshot=lambda data,rate:None):
+    """Bounded short-buffer PTT capture. Each completed header is copied once.
+    Snapshots of accumulated PCM are in RAM only, with no synchronous ASR work
+    on the recording thread. On release collect remaining complete/partial
+    headers in original queue order and close the driver before final decode.
+    """
+    if released.is_set() or cancelled():return b"","silence"
+    dll=ct.WinDLL("winmm");handle=ct.c_void_p()
+    dll.waveInOpen.argtypes=(ct.POINTER(ct.c_void_p),wt.UINT,ct.POINTER(Format),ct.c_size_t,ct.c_size_t,wt.DWORD)
+    dll.waveInOpen.restype=wt.UINT
+    for name in ("waveInPrepareHeader","waveInAddBuffer","waveInUnprepareHeader"):
+        fn=getattr(dll,name);fn.argtypes=(ct.c_void_p,ct.POINTER(Header),wt.UINT);fn.restype=wt.UINT
+    for name in ("waveInStart","waveInStop","waveInReset","waveInClose"):
+        fn=getattr(dll,name);fn.argtypes=(ct.c_void_p,);fn.restype=wt.UINT
+    def check(code,stage):
+        if code:raise MicrophoneError(stage,code)
+    for rate in SUPPORTED_RATES:
+        if released.is_set() or cancelled():return b"","silence"
+        fmt=Format(1,1,rate,rate*2,2,16,0)
+        code=dll.waveInOpen(ct.byref(handle),device_id,ct.byref(fmt),0,0,0)
+        if code==0:break
+        if code!=32:check(code,"打开")
+    else:check(32,"打开")
+    from collections import deque
+    prepared=[];pending=deque();raw=bytearray();started=False;limit=rate*2*MAX_SECONDS
+    size=max(2,round(rate*.16)*2);step=rate*2
+    next_preview=step
+    def append(header):
+        count=int(header.recorded)
+        if not 0<=count<=size or count%2:raise RuntimeError("录音缓冲区长度无效")
+        if count:raw.extend(ct.string_at(header.data,count))
+    try:
+        if released.is_set() or cancelled():return b"","silence"
+        for _ in range(4):
+            data=ct.create_string_buffer(size);hdr=Header(ct.addressof(data),size)
+            check(dll.waveInPrepareHeader(handle,ct.byref(hdr),ct.sizeof(hdr)),"准备")
+            prepared.append((data,hdr))
+            check(dll.waveInAddBuffer(handle,ct.byref(hdr),ct.sizeof(hdr)),"缓冲")
+            pending.append(hdr)
+        if released.is_set() or cancelled():return b"","silence"
+        check(dll.waveInStart(handle),"开始录音");started=True;ready()
+        end=time.monotonic()+MAX_SECONDS
+        while not released.is_set() and not cancelled() and time.monotonic()<end and len(raw)<limit:
+            if pending and pending[0].flags&1:
+                hdr=pending.popleft();append(hdr)
+                if len(raw)>=next_preview:
+                    next_preview=len(raw)+step
+                    if not released.is_set() and not cancelled():snapshot(bytes(raw[:limit]),rate)
+                hdr.recorded=0
+                check(dll.waveInAddBuffer(handle,ct.byref(hdr),ct.sizeof(hdr)),"缓冲")
+                pending.append(hdr)
+            else:released.wait(.01)
+        too_long=not released.is_set() or time.monotonic()>=end or len(raw)>=limit
+        check(dll.waveInStop(handle),"结束录音");check(dll.waveInReset(handle),"复位录音")
+        for hdr in pending:append(hdr)
+        if cancelled():return b"","silence"
+        if too_long or len(raw)>limit:return b"","too_long"
+        pcm=pcm_to_16k(bytes(raw),rate)
+        return (pcm,"speech") if len(pcm)>=RATE*2//8 else (b"","silence")
+    finally:
+        try:check(dll.waveInReset(handle),"释放前复位")
+        finally:
+            error=None
+            for data,hdr in prepared:
+                try:check(dll.waveInUnprepareHeader(handle,ct.byref(hdr),ct.sizeof(hdr)),"释放缓冲")
+                except Exception as exc:error=error or exc
+                finally:ct.memset(ct.addressof(data),0,ct.sizeof(data))
+            try:check(dll.waveInClose(handle),"关闭设备")
+            finally:
+                raw[:]=b"\0"*len(raw)
+            if error:raise error

@@ -4,6 +4,7 @@ import hashlib, json, os, re, tempfile, time
 from pathlib import Path
 from PIL import Image, ImageDraw, ImageFont
 import screen_local as screen
+import decision_engine
 import task_local as tasks
 import status_agent
 import input_controls
@@ -16,6 +17,7 @@ STORE=ROOT/"visual_skills.json"
 MAX_STEPS=18
 MAX_SECONDS=150
 MAX_SETTLE_READS=2
+MAX_LOADING_READS=5
 MAX_RECOVERIES=2
 MAX_SEEK_PAGES=6
 # Explicit delegation to the currently selected window, not every conversational sentence.
@@ -27,7 +29,14 @@ NAV=re.compile(r"^(?:开始|继续|下一步|上一步|返回|选择|进入|打�
 
 def request(text):
     s=tasks.command_text(text)
+    login=re.fullmatch(r"(?:直接|自动)?(?:登录|登陆)\s*([\w .-]{1,50})|(?:打开|启动)\s*([\w .-]{1,50}?)[，,]?\s*(?:然后|并|并且)?(?:直接|自动)?登录",s)
+    if login:
+        name=(login[1] or login[2]).strip()
+        if name in ("当前应用","当前软件","当前窗口"):return "登录当前应用"
+        if split_launch("打开"+name+"，登录当前应用")[0]:return "打开"+name+"，登录当前应用"
     if re.match(r"^(?:怎么|如何|为什么|解释|介绍|不要|别|只回答|仅回答)",s):return None
+    launch,tail=split_launch(s)
+    if launch and (seek_intent(tail) or decision_engine.query(tail)):return s
     m=PREFIX.fullmatch(s)
     if m:s=m[1].strip()
     # A status question attached to an explicit open command remains an action,
@@ -36,6 +45,7 @@ def request(text):
     if status_agent.requested(s):return s
     if re.match(r"^(?:双击|右键(?:点击|单击)?|拖动|拖拽|移动鼠标|按下|按住)",s):return s
     if tasks.read_only_question(text):return None
+    if verified_sequence(s):return s
     if state_intent(s):return s
     if m and 1<=len(s)<=1000:return s
     return None
@@ -48,6 +58,23 @@ def split_launch(goal):
     req=tasks.direct_request("打开"+name)
     if req and req["kind"] in ("open_builtin","open_installed"):return (name,req),m[2]
     return None,goal
+
+
+def verified_sequence(goal):
+    """Split explicit same-window milestones only when each has a result reader."""
+    raw=tasks.command_text(goal)
+    raw=re.sub(r"^在当前(?:窗口|软件|界面|应用)(?:里面|中|里)?\s*","",raw)
+    parts=re.split(r"\s*(?:[，,；;]\s*(?:然后|接着|再)?|然后|接着)\s*",raw)
+    if not 2<=len(parts)<=6:
+        return ()
+    for part in parts:
+        state=state_intent(part)
+        if state and not state.get("error"):
+            continue
+        seek=seek_intent(part)
+        if not seek or seek["verb"] not in ("查找","寻找","找到","定位"):
+            return ()
+    return tuple(parts)
 
 def risky(text):
     return bool(RISK.search(str(text))) or tasks.needs_review(str(text))
@@ -177,7 +204,7 @@ def region_evidence(regions):
     return result
 
 
-def mark_regions(frame,box,targets,limit=8):
+def mark_regions(frame,box,targets,limit=8,visible_ids=()):
     """Actual multi-scale edge candidates + native/panel fallback, preview only."""
     limit=max(1,min(12,int(limit)))
     local=frame.crop(box).convert("RGB")
@@ -222,8 +249,23 @@ def mark_regions(frame,box,targets,limit=8):
         for origin,rows in (("shape",screen.candidate_regions(local,limit=limit*2,include_icons=True)),("glyph",screen.glyph_regions(local,limit=limit*2))):
             for l,y,r,b in rows:add({"rect":(l+box[0],y+box[1],r+box[0],b+box[1]),"origin":origin,"geometry_hint":"observed shape bounds"})
     for item in native_candidates[max(1,limit//2):]:add(item)
+    def mark_known(image):
+        if not visible_ids:return
+        draw=ImageDraw.Draw(image)
+        for row in targets:
+            if row.get("id") not in visible_ids:continue
+            rect=screen.valid_rect(row.get("rect"),box)
+            if not rect:continue
+            x=round((rect[0]-box[0])*image.width/w)
+            y=round((rect[1]-box[1])*image.height/h)
+            tag=row["id"]
+            extent=draw.textbbox((0,0),tag)
+            y=max(0,y-(extent[3]+3))
+            draw.rectangle((x,y,x+extent[2]+3,y+extent[3]+2),fill="#134a71")
+            draw.text((x+1,y),tag,fill="white")
     if not extra:
         local.thumbnail((960,960),Image.Resampling.LANCZOS)
+        mark_known(local)
         return screen.png_b64(local),extra
     # Always include an independently enlarged contact sheet for each of
     # the exact same IDs. Draw labels after final resize so they stay readable
@@ -231,6 +273,7 @@ def mark_regions(frame,box,targets,limit=8):
     columns=min(4,len(extra));rows=(len(extra)+columns-1)//columns
     cell_h=110;sheet_h=rows*cell_h+22
     crop=local.copy();crop.thumbnail((960,max(230,960-sheet_h)),Image.Resampling.LANCZOS)
+    mark_known(crop)
     sx,sy=crop.width/w,crop.height/h
     try:font=ImageFont.load_default(size=15)
     except (TypeError,OSError):font=ImageFont.load_default()
@@ -675,6 +718,24 @@ class Session:
         self.recoveries=0;self.recovery_history=[];self._recovered_states=set()
         self.recovery_pending=False;self.dispatch_uncertain=False
         self.observation_pending=False;self.observation_notice=""
+        self.loading_reads=0
+
+    def wait_for_loading(self,targets):
+        """Hold a pending action across a loading-only scene until the actual page arrives."""
+        labels={re.sub(r"\s+","",str(t.get("text",""))).casefold().strip(".…")
+                for t in targets if screen.trustworthy_observation(t)}
+        labels.discard("")
+        marker=r"(?:正在加载|加载中|正在连接|连接中|请稍候|请稍等|loading|connecting|pleasewait)(?:[.…。]*(?:100|\d{1,2})%)?"
+        messages={label for label in labels if re.fullmatch(marker,label)}
+        # WinRT can return both the line and its individual words/characters.
+        if not messages or any(not any(label in msg for msg in messages)
+                               and not re.fullmatch(r"(?:100|\d{1,2})%",label) for label in labels):
+            self.loading_reads=0
+            return False
+        if self.loading_reads>=MAX_LOADING_READS:
+            raise RuntimeError("目标窗口持续显示加载提示，未观察到可操作页面")
+        self.loading_reads+=1
+        return True
     def invalidate_hints(self):
         # A stale route is not a new permission. Stop using the remembered
         # sequence and remove only this task's cache entry.
@@ -708,7 +769,8 @@ class Session:
                 nav_changed=changed=screen.scroll_progress(step["scroll_before"],targets,step["scroll_amount"])
                 focus_changed=False
             if step.get("native_state_before"):
-                proof=state_readback(self.goal,step["native_state_before"],targets)
+                proof=(screen.state_readback(step["native_state_before"],targets,step["state_op"],step["desired_state"])
+                       if step.get("exploration") else state_readback(self.goal,step["native_state_before"],targets))
                 nav_changed=changed=proof is not None
                 focus_changed=False
                 step["native_state_verified"]=changed
@@ -836,7 +898,7 @@ class Session:
         # A no-progress control remains excluded even if unrelated text changed.
         if label in self._failed_labels_anywhere and not action.get("native_scroll"):return False
         if label in self._nonrepeatable_labels:return False
-        if action.get("action")=="native_state" and any(t.get("action")=="native_state" for t in self.trace):return False
+        if action.get("action")=="native_state" and not action.get("exploration") and any(t.get("action")=="native_state" for t in self.trace):return False
         if action.get("native_scroll"):
             prior=[t for t in self.trace if t.get("scroll_before")]
             if len(prior)>=MAX_SEEK_PAGES or any(not t.get("changed") and screen.same_native_identity(t["scroll_before"],action.get("evidence",{})) for t in prior):
@@ -871,6 +933,7 @@ class Session:
             keys=("source","role","runtime_id","native_role","native_name","text","label_origin","class_name","process_id","automation_id","rect","clipped","selected","toggle_state","expand_state")
             self.pending["native_state_before"]={k:evidence[k] for k in keys if k in evidence}
             self.pending["state_op"]=action["state_op"]
+            self.pending["exploration"]=bool(action.get("exploration"))
             self.pending["desired_state"]=action["desired_state"]
         self.dispatched+=1
         hint=action.get("_memory_hint")

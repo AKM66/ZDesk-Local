@@ -69,6 +69,15 @@ class CoreTests(unittest.TestCase):
             self.assertEqual(model_local.load_profile(p),(model_local.BASELINE,model_local.BASELINE))
             p.write_text('{"text_model":"qwen3:4b-instruct","vision_model":"qwen2.5vl:3b"}')
             self.assertEqual(model_local.load_profile(p),("qwen3:4b-instruct",model_local.BASELINE))
+    def test_new_default_and_legacy_profile_migration(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path=Path(directory)/"profile.json"
+            self.assertEqual(model_local.BASELINE,"qwen3.5:4b-q4_K_M")
+            self.assertEqual(model_local.load_profile(path),(model_local.BASELINE,model_local.BASELINE))
+            self.assertTrue(model_local.cpu_required(model_local.BASELINE,path))
+            path.write_text('{"text_model":"qwen2.5vl:3b","vision_model":"qwen2.5vl:3b"}')
+            self.assertEqual(model_local.load_profile(path),(model_local.BASELINE,model_local.BASELINE))
+            self.assertNotIn("qwen2.5vl:3b",model_local.CANDIDATES)
     def test_memory_retains_turn_and_clear(self):
         with tempfile.TemporaryDirectory() as directory:
             p=Path(directory)/"mem.json"

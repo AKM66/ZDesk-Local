@@ -60,7 +60,11 @@ public static class ZDeskForeground {
             [Math]::Abs($rect.Top-[double]$old[1]) -gt 12 -or [Math]::Abs($rect.Right-[double]$old[2]) -gt 12 -or
             [Math]::Abs($rect.Bottom-[double]$old[3]) -gt 12) { throw 'UIA control position changed' }
         $pattern=$null
-        if ($want.operation -eq 'scroll') {
+        if ($want.operation -eq 'focus') {
+            if ($cur.ControlType -ne [Windows.Automation.ControlType]::Edit -or !$cur.IsKeyboardFocusable -or [ZDeskForeground]::GetForegroundWindow() -ne $hwnd){throw 'Editor focus target changed'}
+            $answer.dispatched=$true
+            $match.SetFocus()
+        } elseif ($want.operation -eq 'scroll') {
             if (-not $match.TryGetCurrentPattern([Windows.Automation.ScrollPattern]::Pattern,[ref]$pattern)) {throw 'Control no longer supports native ScrollPattern'}
             $sp=$pattern.Current
             if (-not $sp.VerticallyScrollable) {throw 'Vertical scrolling unavailable'}

@@ -24,6 +24,18 @@ def result(t):
 
 
 class GroundingTests(unittest.TestCase):
+    def test_dense_cjk_substrings_do_not_hide_later_observed_button(self):
+        rows=[]
+        for line in range(8):
+            for col,char in enumerate("这是一行很长的中文说明文字"):
+                x,y=20+col*16,20+line*28
+                rows.append(dict(role="word",text=char,rect=[x,y,x+15,y+18],line_id=line))
+        rows.append(dict(role="word",text="Export",rect=[400,400,480,428],line_id=12))
+        targets=screen.make_targets({"ocr":rows},BOX)
+        self.assertIsNotNone(screen.exact_click("点击Export",targets))
+        rows.append(dict(role="word",text="Export",rect=[480,490,550,520],line_id=13))
+        self.assertIsNone(screen.exact_click("点击Export",screen.make_targets({"ocr":rows},BOX)))
+
     def test_native_and_contained_ocr_are_same_real_control(self):
         uia=target("U1","Next",runtime_id=[1,2],invokable=True)
         ocr=target("O3","Next",(50,35,95,55),"ocr","word")
@@ -74,6 +86,22 @@ class FeedbackTests(unittest.TestCase):
 
     def session(self):
         return visual.Session("complete practice","fixture.exe",path=self.path)
+
+    def test_loading_frames_preserve_pending_click_until_destination(self):
+        sess=self.session()
+        sess.state([self.a],"")
+        sess.record(click(self.a))
+        labels=[target("O1","正在加载…",source="ocr",role="line"),target("O2","加载",source="ocr",role="word")]
+        for _ in range(visual.MAX_LOADING_READS):
+            self.assertTrue(sess.wait_for_loading(labels))
+        with self.assertRaisesRegex(RuntimeError,"持续显示加载"):
+            sess.wait_for_loading(labels)
+        self.assertFalse(sess.trace)
+        self.assertFalse(sess.wait_for_loading(labels+[self.b]))
+        sess.state([self.b],"destination",settle=True)
+        self.assertTrue(sess.trace[0]["navigation_changed"])
+        self.assertEqual(sess.dispatched,1)
+        self.assertTrue(sess.wait_for_loading(labels))
 
     def test_delayed_observation_has_bounded_no_dispatch_wait(self):
         sess=self.session()

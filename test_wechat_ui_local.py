@@ -93,6 +93,13 @@ class WechatEvidence(unittest.TestCase):
         button=row("发送（s）",send()["rect"])
         with patch.object(w,"_dual",return_value=[[button],[button]]):
             self.assertEqual(w.observe_send(FRAME,BOX)["rect"],send()["rect"])
+    def test_title_same_text_shifted_ocr_geometry_rechecks_two_real_scales(self):
+        primary1=row("某某联系人",(1102,369,1264,404));primary2=row("某某联系人",(1102,348,1263,378))
+        fallback1=row("某某联系人",(1102,348,1263,378));fallback2=row("某某联系人",(1101,345,1263,377))
+        with patch.object(w,"_dual",side_effect=[[[primary1],[primary2]],[[fallback1],[fallback2]]]):
+            self.assertEqual(w.observe_header(FRAME,BOX,"某某联系人")["text"],"某某联系人")
+        with patch.object(w,"_dual",return_value=[[primary1],[row("其他联系人",primary2["rect"])]]):
+            self.assertIsNone(w.observe_header(FRAME,BOX,"某某联系人"))
     def test_composer_blank_caret_and_nonempty(self):
         frame=FRAME.copy()
         composer=w.composer_region(frame,BOX,header(),send())
@@ -149,4 +156,62 @@ class WechatEvidence(unittest.TestCase):
         self.assertIsNone(w.observe_search_placeholder(FRAME,(0,0,200,100)))
         self.assertEqual(w.normalize("你好 , 今天怎么样 ?"),"你好,今天怎么样?")
         self.assertEqual(w.normalize("hello, world!"),"hello, world!")
+class IndependentReceiptTests(unittest.TestCase):
+    def frames(self):
+        before=FRAME.copy();d=ImageDraw.Draw(before)
+        # Unrelated older unreadable bubbles remain visible.
+        d.rounded_rectangle((1110,475,1240,525),8,fill="#ffffff")
+        d.text((1130,490),"old",fill="black")
+        d.rounded_rectangle((1710,570,1855,620),8,fill="#95ec69")
+        d.text((1730,585),"old outgoing",fill="black")
+        after=before.copy();draw=ImageDraw.Draw(after)
+        draw.rounded_rectangle((1675,700,1855,750),8,fill="#95ec69")
+        draw.text((1690,715),"new outgoing",fill="black")
+        reply=after.copy();dr=ImageDraw.Draw(reply)
+        dr.rounded_rectangle((1110,780,1255,830),8,fill="#ffffff")
+        dr.text((1130,795),"new reply",fill="black")
+        return before,after,reply
+
+    def test_visual_occurrence_ignores_old_history_and_position(self):
+        before,after,reply=self.frames()
+        comp=w.composer_region(before,BOX,header(),send())
+        first=w.bubble_shapes(before,BOX,header(),comp,"outgoing")
+        second=w.bubble_shapes(after,BOX,header(),comp,"outgoing")
+        self.assertEqual(len(first),1);self.assertEqual(len(second),2)
+        self.assertIsNotNone(w.new_bubble_shape(first,second))
+        self.assertIsNone(w.new_bubble_shape(second,second))
+        moved=[dict(first[0],rect=(1710,700,1855,750))]
+        self.assertIsNone(w.new_bubble_shape(first,moved))
+        self.assertIsNotNone(w.new_bubble_shape(first,[first[0],dict(first[0],rect=(1710,700,1855,750))]))
+        new=w.new_bubble_shape(w.bubble_shapes(after,BOX,header(),comp,"incoming"),w.bubble_shapes(reply,BOX,header(),comp,"incoming"))
+        self.assertIsNotNone(new)
+
+    def test_sent_receipt_does_not_require_whole_history_ocr(self):
+        import wechat_workflow_local as wf
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+        before,after,reply=self.frames();comp=w.composer_region(before,BOX,header(),send())
+        parts=(header(),send(),comp)
+        class Desk:
+            clicks=0
+            def observe(self):return SimpleNamespace(frame=after if self.clicks else before,box=BOX,identity=(1,))
+            def stop(self):return False
+            def click(self,*args):self.clicks+=1
+        desk=Desk()
+        with patch.object(wf,"_composer",return_value=parts),patch.object(wf,"_draft_composer",return_value=parts),patch.object(w,"chat_rows",return_value=None),patch.object(w,"observe_empty",return_value=True),patch.object(w,"localized_bubble_text",return_value="new outgoing"):
+            clicked,baseline,verified=wf.send_once(desk,"测试联系人","测试联系人","new outgoing",{"verified":True},lambda *args:True,lambda _:None)
+        self.assertTrue(clicked);self.assertTrue(verified);self.assertEqual(desk.clicks,1)
+        self.assertIsNotNone(baseline["incoming"])
+        replydesk=Mock();replydesk.stop.return_value=False;replydesk.observe.return_value=SimpleNamespace(frame=reply,box=BOX,identity=(1,))
+        with patch.object(wf,"_composer",return_value=parts),patch.object(w,"localized_bubble_text",return_value="new reply"):
+            text=wf.wait_reply(replydesk,"测试联系人","测试联系人",baseline,lambda _:None,timeout=2,sleep=lambda _:None)
+        self.assertEqual(text,"new reply")
+        # Same old pixels cannot satisfy a second dispatch receipt.
+        desk=Desk()
+        old_observe=desk.observe
+        desk.observe=lambda:SimpleNamespace(frame=before,box=BOX,identity=(1,))
+        with patch.object(wf,"_composer",return_value=parts),patch.object(wf,"_draft_composer",return_value=parts),patch.object(w,"chat_rows",return_value=None),patch.object(w,"observe_empty",return_value=True),patch.object(w,"localized_bubble_text",return_value="new outgoing"),patch.object(wf.time,"sleep"):
+            clicked,_,verified=wf.send_once(desk,"测试联系人","测试联系人","new outgoing",{"verified":True},lambda *args:True,lambda _:None)
+        self.assertTrue(clicked);self.assertFalse(verified);self.assertEqual(desk.clicks,1)
+
 if __name__=="__main__":unittest.main()

@@ -36,12 +36,12 @@ endlocal
 curl.exe --noproxy "*" -fsS --retry 20 --retry-connrefused --retry-delay 1 http://127.0.0.1:11435/api/tags >nul || goto fail
 :model
 powershell.exe -NoLogo -NoProfile -NonInteractive -File "%CD%\runtime-owner.ps1" -Mode Listener || goto conflict
-curl.exe --noproxy "*" -fsS http://127.0.0.1:11435/api/tags | findstr /L /C:"qwen2.5vl:3b" >nul || goto missingmodel
+curl.exe --noproxy "*" -fsS http://127.0.0.1:11435/api/tags | findstr /L /C:"qwen3.5:4b-q4_K_M" >nul || goto missingmodel
 powershell.exe -NoLogo -NoProfile -NonInteractive -File "%CD%\runtime-owner.ps1" -Mode Ready || goto missingmodel
 if exist "ZDesk.exe" (
  start "" ZDesk.exe
 ) else if exist "agent.py" (
- python -B -c "import tkinter; from PIL import ImageGrab" || goto pythonfail
+ python -B -c "import tkinter, numpy; from PIL import ImageGrab" || goto pythonfail
  python -B -c "import pathlib,subprocess,sys; p=pathlib.Path(sys.executable).with_name('pythonw.exe'); subprocess.Popen([str(p if p.is_file() else pathlib.Path(sys.executable)),'-B','agent.py'],creationflags=subprocess.CREATE_NO_WINDOW)" || goto fail
 ) else goto fail
 exit /b
@@ -54,11 +54,11 @@ echo Local Ollama runtime missing. Run setup-local.cmd once before offline use.
 pause
 exit /b 1
 :missingmodel
-echo Local qwen2.5vl:3b model missing. Run setup-local.cmd once. No automatic cloud requests.
+echo Local qwen3.5:4b-q4_K_M model missing. Run setup-local.cmd once. No automatic cloud requests.
 pause
 exit /b 1
 :pythonfail
-echo Python Tk/Pillow missing. Install the local dependencies before launching.
+echo Python Tk/Pillow/numpy missing. Install the local dependencies before launching.
 pause
 exit /b 1
 :fail

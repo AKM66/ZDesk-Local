@@ -155,6 +155,7 @@ def _native_dispatch(hwnd,evidence,operation,amount=None,desired=None):
     if operation=="scroll":
         want.update(operation="scroll",amount=amount,scroll_v_percent=evidence["scroll_v_percent"],
                     scroll_v_view=evidence.get("scroll_v_view"))
+    if operation=="focus":want["operation"]="focus"
     if operation in NATIVE_STATE_FIELDS:
         want.update(operation=operation,expected_state=state_value(evidence,operation),desired_state=desired)
     payload={"hwnd":int(hwnd),"invoke":want}
@@ -292,7 +293,19 @@ def make_targets(data, box):
     uia=data.get("uia") or []
     ocr=data.get("ocr") or []
     # UIA is already absolute; OCR rectangles are relative to the crop.
-    for source, items in (("uia",uia),("ocr",[x for x in ocr if x.get("role")=="region"]+merge_ocr_cjk(ocr)+ocr)):
+    # Keep actual OCR labels ahead of speculative CJK substrings. If a
+    # reconstructed phrase corroborates an entire observed line, retain its
+    # phrase role so exact-click grounding still works on split characters.
+    phrases=merge_ocr_cjk(ocr)
+    ordered_ocr=[row for row in ocr if row.get("role")=="region"]+phrases+ocr
+    if len(ordered_ocr)>min(220,MAX_TARGETS-min(140,len(uia))):
+        def observation_key(row):
+            return canonical(row.get("text","")),tuple(row.get("rect") or ())
+        by_geometry={observation_key(row):row for row in phrases}
+        primary=[by_geometry.get(observation_key(row),row) if row.get("role")=="line" else row for row in ocr]
+        primary.sort(key=lambda row:row.get("role") not in ("region","line","phrase"))
+        ordered_ocr=primary+phrases
+    for source, items in (("uia",uia),("ocr",ordered_ocr)):
         for obj in items[:(140 if source=="uia" else 220)]:
             label=str(obj.get("text","")).strip()[:100]
             role=str(obj.get("role",""))[:30]

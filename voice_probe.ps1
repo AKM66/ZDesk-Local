@@ -1,4 +1,4 @@
-$ErrorActionPreference='Stop'
+﻿$ErrorActionPreference='Stop'
 $ProgressPreference='SilentlyContinue'
 [Console]::InputEncoding=[Text.UTF8Encoding]::new($false)
 [Console]::OutputEncoding=[Text.UTF8Encoding]::new($false)
@@ -18,6 +18,17 @@ function New-Recognizer {
     $builder.Append($choices)
     $commands=New-Object System.Speech.Recognition.Grammar $builder
     $commands.Name='command';$r.LoadGrammar($commands)
+    if ($req.kind -in @('wake','transcribe_wake_pcm')) {
+        $prefix=[System.Speech.Recognition.Choices]::new([string[]]@('嗨高高','嘿高高','Hi 高高'))
+        foreach($withTail in @($false,$true)){
+            $g=[System.Speech.Recognition.GrammarBuilder]::new()
+            $g.Culture=$culture;$g.Append($prefix)
+            if($withTail){$g.AppendDictation()}
+            $wake=[System.Speech.Recognition.Grammar]::new($g)
+            $wake.Name=if($withTail){'wake_command'}else{'wake'}
+            $r.LoadGrammar($wake)
+        }
+    }
     $r.InitialSilenceTimeout=[TimeSpan]::FromSeconds(5)
     $r.BabbleTimeout=[TimeSpan]::FromSeconds(8)
     $r.EndSilenceTimeout=[TimeSpan]::FromMilliseconds(700)
@@ -42,14 +53,14 @@ try {
         $s=New-Object System.Speech.Synthesis.SpeechSynthesizer
         try {$voices=@($s.GetInstalledVoices() | ForEach-Object {@{name=$_.VoiceInfo.Name;culture=$_.VoiceInfo.Culture.Name;gender=$_.VoiceInfo.Gender.ToString();available=$_.Enabled}})} finally {$s.Dispose()}
         $out=@{ok=$true;recognizers=$recognizers;voices=$voices}
-    } elseif($req.kind -eq 'recognize') {
+    } elseif($req.kind -in @('recognize','wake')) {
         $r=New-Recognizer
         try {
             $r.SetInputToDefaultAudioDevice()
             $a=$r.Recognize([TimeSpan]::FromSeconds(5))
             $out=Convert-Result $a
         } finally {$r.Dispose()}
-    } elseif($req.kind -eq 'transcribe_pcm') {
+    } elseif($req.kind -in @('transcribe_pcm','transcribe_wake_pcm')) {
         if ([string]$req.text -and ([string]$req.text).Length -gt 690000) {throw 'Invalid PCM length'}
         $raw=[Convert]::FromBase64String([string]$req.text)
         if ($raw.Length -gt 512000 -or ($raw.Length % 2) -ne 0) {throw 'Invalid PCM length'}
